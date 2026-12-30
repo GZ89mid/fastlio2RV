@@ -46,6 +46,9 @@
 #include <Eigen/Geometry>
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
+#ifdef FASTLIO_SPINE_FILTER
+#include "spine_filter.hpp"
+#endif
 
 #include "../mtk/types/vect.hpp"
 #include "../mtk/types/SOn.hpp"
@@ -1811,7 +1814,12 @@ public:
 			#else
 				cov P_temp = (P_/R).inverse();
 				//Eigen::Matrix<scalar_type, 12, Eigen::Dynamic> h_T = h_x_.transpose();
-				Eigen::Matrix<scalar_type, 12, 12> HTH = h_x_.transpose() * h_x_; 
+				Eigen::Matrix<scalar_type, 12, 12> HTH;
+#ifdef FASTLIO_SPINE_FILTER
+				const bool compact = n == 23 && spine_filter::gram(h_x_.data(), h_x_.rows(), HTH.data());
+				if (!compact)
+#endif
+					HTH.noalias() = h_x_.transpose() * h_x_;
 				P_temp. template block<12, 12>(0, 0) += HTH;
 				/*
 				Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
@@ -1831,7 +1839,10 @@ public:
 				*/
 				cov P_inv = P_temp.inverse();
 				//std::cout << "line 1781" << std::endl;
-				K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
+#ifdef FASTLIO_SPINE_FILTER
+				if (!compact || !spine_filter::gain(P_inv.data(), h_x_.data(), h_x_.rows(), dyn_share.h.data(), K_h.data()))
+#endif
+					K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
 				//std::cout << "line 1780" << std::endl;
 				//cov HTH_cur = cov::Zero();
 				//HTH_cur. template block<12, 12>(0, 0) = HTH;

@@ -1,5 +1,7 @@
 # fastlio2RV
 
+[可选的 SpineKernel FP64 算子、滤波优化和 K3 复测步骤](SPINE.md)
+
 仓库名为 `fastlio2RV`，ROS 2 包名为 `fastlio2rv`。从旧版升级时请使用新的构建目录和安装前缀。跨进程 A100 资源锁沿用原有协议名，以兼容已有的 K3 程序。
 
 从本工作区的 FASTLIO2_SAM_LC 提取的 ROS 2 激光惯性里程计。目标板为进迭时空 K3。发布 `local → body` 的局部位姿，接收点云和 IMU。独立编译与回放不需要 SAM、GTSAM、VGICP、GLIM 或 CUDA。保存的是活动局部地图，未做回环校正。
