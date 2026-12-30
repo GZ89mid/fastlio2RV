@@ -62,6 +62,7 @@ def main():
     p.add_argument('--a',choices=['auto','sweep',*map(str,range(9))],default='8')
     p.add_argument('--stages',default='match')
     p.add_argument('--frames',type=int,default=0,help='zero runs the full recording')
+    p.add_argument('--align-gravity',choices=['true','false'],help='override initial roll/pitch alignment from YAML')
     p.add_argument('--continuous',action='store_true')
     p.add_argument('--no-map',action='store_true')
     args=p.parse_args()
@@ -80,6 +81,8 @@ def main():
     cmd=['taskset','-c',','.join(map(str,mask)),str(args.exe),'--ros-args',
          '--params-file',str(ROOT/'config/mapping.yaml'),'--params-file',str(ROOT/'config'/cfg),
          '-p','local_rate:=100.0']
+    if args.align_gravity is not None:
+        cmd+=['-p','lio_builder.align_gravity:='+args.align_gravity]
     if not args.no_map: cmd+=['-p','save_local_pcd:='+str(out/'local.pcd')]
     (out/'run.json').write_text(json.dumps(dict(cmd=cmd,bag=str(dbfile),x=args.x,a=a,continuous=args.continuous,
         frames=args.frames,env={k:v for k,v in env.items() if k.startswith(('K3_','OMP_','OPENBLAS_','ROS_DOMAIN','ROS_LOCALHOST','FASTRTPS_DEFAULT_PROFILES_FILE'))}),indent=2))

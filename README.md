@@ -2,7 +2,7 @@
 
 面向 **进迭时空 SpacemiT K3** 的 ROS 2 激光惯性里程计。项目从 [FASTLIO2_SAM_LC](https://github.com/liangheming/FASTLIO2_SAM_LC) 提取 FAST-LIO2 前端，用 X100 CPU 核与 A100 AI 核协同处理点云和 IMU，输出局部位姿、TF 和去畸变点云。可独立运行，无需 CUDA 或图优化后端。
 
-[快速开始](#快速开始) · [接入雷达](#接入雷达) · [K3 实测](#k3-实测) · [下载录包](https://github.com/GZ89mid/fastlio2RV/releases/tag/k3-rosbags-v1) · [调度与调优](docs/k3-runtime.md) · [FP64 滤波实现](SPINE.md)
+[快速开始](#快速开始) · [接入雷达](#接入雷达) · [重力对齐](#重力对齐) · [K3 实测](#k3-实测) · [下载录包](https://github.com/GZ89mid/fastlio2RV/releases/tag/k3-rosbags-v1) · [调度与调优](docs/k3-runtime.md) · [FP64 滤波实现](SPINE.md)
 
 在同一块 K3 上连续回放 V65 录包，fastlio2RV 比原前端少用 **45.10% 的 X100 核秒**，**位姿计算 P99 降低 43.50%**。两组都输出 1,143 个有效位姿。接收延迟超过 100 ms 的帧数从 42 降至 0。
 
@@ -54,7 +54,7 @@
 ```bash
 sudo apt update
 sudo apt install git build-essential cmake ninja-build patch libeigen3-dev libpcl-dev spacemit-runtime \
-  ros-humble-ament-cmake ros-humble-rclcpp ros-humble-sensor-msgs ros-humble-nav-msgs \
+  ros-humble-ament-cmake ros-humble-rclcpp ros-humble-rcl-interfaces ros-humble-sensor-msgs ros-humble-nav-msgs \
   ros-humble-geometry-msgs ros-humble-tf2-ros ros-humble-pcl-conversions \
   ros-humble-rclpy ros-humble-tf2-msgs ros-humble-launch-ros python3-psutil curl unzip
 ```
@@ -138,6 +138,44 @@ ros2 topic hz /slam_odom
 ```
 
 节点发布 `/slam_odom`（`nav_msgs/msg/Odometry`）和 `local → body` 的 TF。有订阅者时还会发布 `/body_cloud` 和 `/local_cloud`。在启动命令末尾追加 `-p save_local_pcd:="$HOME/local_$(date +%s).pcd"`，正常退出时保存局部 XYZI 地图。文件已存在时拒绝覆盖。
+
+## 重力对齐
+
+**V65 和 MID-360 的 ROS 2 预设均默认开启初始横滚角（roll）和俯仰角（pitch）校正。** 启动时让设备保持静止，允许倾斜放置。默认需要至少 1 秒连续低运动数据和 100 个 IMU 样本。通过静止检查后，前端用加速度和角速度各分量的中位数估计重力方向与陀螺仪零偏。
+
+| `lio_builder.align_gravity` | 初始姿态与局部坐标系 |
+| --- | --- |
+| `true`（ROS 默认） | 将静止加速度计测得的向上方向旋到 `local` 的 +Z，重力沿 −Z。设备若倾斜，`/slam_odom` 和 TF 会反映实际倾角，地图以重力方向为竖直轴。 |
+| `false` | 保留初始机体坐标轴，初始旋转为单位阵。仍执行静止初始化和重力补偿，重力向量在该坐标系中可以倾斜。 |
+
+该开关只决定初始化时如何建立局部坐标系。运动中滤波器继续跟踪姿态，爬坡或转弯时不会强制将 roll、pitch 清零。仅凭重力无法确定绝对航向角（yaw）。
+
+### 启动时选择
+
+以下命令任选一条。使用 MID-360 时把 `c01` 换为 `mid360_bag`。
+
+```bash
+bash tools/k3.sh run c01 -p lio_builder.align_gravity:=true
+bash tools/k3.sh run c01 -p lio_builder.align_gravity:=false
+```
+
+使用 ROS 2 launch 时，`align_gravity:=true` 或 `false` 优先于 YAML。省略该参数或传 `config` 则沿用配置文件。普通 launch 的 K3 调度设置见[运行说明](docs/k3-runtime.md)。
+
+```bash
+source /opt/ros/humble/setup.bash
+source install-k3/share/fastlio2rv/local_setup.bash
+ros2 launch fastlio2rv odometry.launch.py profile:=c01 align_gravity:=false
+```
+
+启动日志中的 `lio_builder.align_gravity=true/false` 显示生效值，`Gravity initialization accepted` 表示静止初始化通过。可在同一 ROS 域用 `ros2 param get /odometry_node lio_builder.align_gravity` 查询。参数启动后只读，切换时需要重启节点并重新初始化。
+
+- **持久设置**　在 [mapping.yaml](config/mapping.yaml) 中修改 `lio_builder.align_gravity`。V65 的 [c01.yaml](config/c01.yaml) 会覆盖这个值，使用 V65 时请改该文件。MID-360 继承通用值。launch 使用安装目录的 YAML，改动源码配置后需重新安装。
+- **录包回放**　例如 `bash tools/k3.sh replay "$bags/c01_new" results/c01_no_align --align-gravity false`。输出目录须为新目录。省略该选项则读取传感器配置。
+- **直接调用 C++**　在构造 `fastlio::LIOBuilder` 前设置 `fastlio::LioParams` 的 `params.align_gravity = true;` 或 `false`。直接构造该结构体时默认值为 `false`，ROS 节点会单独读取参数，默认值为 `true`。
+
+**K3 启动实测**　取 V65 和 MID-360 录包各自的前 35 帧，对比默认、显式开启和关闭三种设置。每次均收到 24 个有效位姿及对应 TF。两款雷达的默认轨迹均与显式开启时逐字节一致。以 V65 为例，首个有效位姿的 roll / pitch 在开启时为 −0.561° / −0.335°，关闭时为 −0.002° / +0.001°。差异来自局部坐标系的定义，不能用角度接近零判断定位精度。
+
+[静止检测](include/lio_builder/gravity_initializer.h) · [姿态和重力初始化](src/lio_builder/imu_processor.cpp) · [倾斜与开关测试](tests/input_pipeline_test.cpp)
 
 ## K3 上如何分配计算
 

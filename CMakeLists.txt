@@ -12,6 +12,7 @@ set(FASTLIO_SPINE_ROOT "" CACHE PATH "SpineKernel tree with the optional FP64 NC
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -35,7 +36,7 @@ add_library(fastlio2rv_core STATIC
   src/lio_builder/lio_builder.cpp)
 target_include_directories(fastlio2rv_core PUBLIC include ${PCL_INCLUDE_DIRS})
 target_compile_definitions(fastlio2rv_core PUBLIC ${PCL_DEFINITIONS})
-ament_target_dependencies(fastlio2rv_core rclcpp sensor_msgs nav_msgs geometry_msgs pcl_conversions)
+ament_target_dependencies(fastlio2rv_core rclcpp rcl_interfaces sensor_msgs nav_msgs geometry_msgs pcl_conversions)
 # The filter uses omp_get_wtime even with a serial matching loop.
 target_link_libraries(fastlio2rv_core ${PCL_LIBRARIES} Eigen3::Eigen OpenMP::OpenMP_CXX Threads::Threads)
 if(FASTLIO_K3_FRONT)

@@ -97,21 +97,36 @@ void testLivox()
 }
 #endif
 
-void testTilt(const Eigen::Vector3d &up)
+void testTilt(const Eigen::Vector3d &up, bool align_gravity)
 {
     fastlio::LioParams params;
-    params.align_gravity = true;
+    params.align_gravity = align_gravity;
     fastlio::LIOBuilder lio(params);
+    const Eigen::Vector3d gyro_bias(0.002, -0.001, 0.003);
+    constexpr double acc_norm = 9.75;
     MeasureGroup meas;
     meas.lidar_time_end = 11.2;
     for (int i = 0; i <= 240; ++i)
-        meas.imus.emplace_back(10. + i * .005, up * 9.81, Eigen::Vector3d::Zero());
+        meas.imus.emplace_back(10. + i * .005, up * acc_norm, gyro_bias);
     lio.mapping(meas);
     assert(lio.getIMUProcessor()->isInitialized());
     auto state = lio.currentState();
     const auto R = state.rot.toRotationMatrix();
-    assert((R * up - Eigen::Vector3d::UnitZ()).norm() < 1e-8);
-    assert((state.grav.get_vect().normalized() + Eigen::Vector3d::UnitZ()).norm() < 1e-8);
+    if (align_gravity)
+    {
+        assert((R * up - Eigen::Vector3d::UnitZ()).norm() < 1e-8);
+        // The shortest rotation aligns the tilt without adding a heading rotation.
+        assert(std::abs(R.trace() - (1.0 + 2.0 * up.z())) < 1e-8);
+        assert((state.grav.get_vect() + state.grav.length * Eigen::Vector3d::UnitZ()).norm() < 1e-8);
+    }
+    else
+    {
+        assert(R.isIdentity(1e-8));
+        assert((state.grav.get_vect() + state.grav.length * up).norm() < 1e-8);
+    }
+    assert((state.bg - gyro_bias).norm() < 1e-12);
+    assert(state.ba.isZero(1e-12));
+    assert(std::abs(lio.getIMUProcessor()->accScale() * acc_norm - fastlio::G_m_s2) < 1e-10);
     lio.reset();
     assert(!lio.getIMUProcessor()->isInitialized() && lio.zuptCount() == 0);
 }
@@ -123,7 +138,10 @@ int main()
 #endif
     testCloud(false, false);
     testCloud(true, true);
-    testTilt(Eigen::Vector3d::UnitX());
-    testTilt(-Eigen::Vector3d::UnitZ());
-    testTilt(Eigen::Vector3d(-1, 2, 3).normalized());
+    testTilt(Eigen::Vector3d::UnitX(), true);
+    testTilt(-Eigen::Vector3d::UnitZ(), true);
+    // The same stationary IMU has both roll and pitch relative to gravity.
+    const Eigen::Vector3d tilted_up = Eigen::Vector3d(-1, 2, 3).normalized();
+    testTilt(tilted_up, true);
+    testTilt(tilted_up, false);
 }

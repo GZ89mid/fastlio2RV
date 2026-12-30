@@ -1,4 +1,5 @@
 #include "ros_input.h"
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <cstdlib>
 #include <exception>
 #include <thread>
@@ -60,7 +61,13 @@ LioParams readLioParams(rclcpp::Node &node)
     p.imu_gyro_cov = node.declare_parameter<double>("lio_builder.imu_gyro_cov", p.imu_gyro_cov);
     p.imu_acc_cov = node.declare_parameter<double>("lio_builder.imu_acc_cov", p.imu_acc_cov);
     p.move_thresh = node.declare_parameter<double>("lio_builder.move_thresh", 1.5);
-    p.align_gravity = node.declare_parameter<bool>("lio_builder.align_gravity", true);
+    // Changing the local frame after initialization would invalidate the map.
+    rcl_interfaces::msg::ParameterDescriptor alignment;
+    alignment.description = "Align initial roll/pitch to gravity. Both modes estimate gravity and gyro bias.";
+    alignment.read_only = true;
+    p.align_gravity = node.declare_parameter<bool>("lio_builder.align_gravity", true, alignment);
+    RCLCPP_INFO(node.get_logger(), "IMU startup: lio_builder.align_gravity=%s (initial roll/pitch alignment)",
+                p.align_gravity ? "true" : "false");
     p.imu_ext_rot = node.declare_parameter<std::vector<double>>("lio_builder.imu_ext_rot", p.imu_ext_rot);
     p.imu_ext_pos = node.declare_parameter<std::vector<double>>("lio_builder.imu_ext_pos", p.imu_ext_pos);
 

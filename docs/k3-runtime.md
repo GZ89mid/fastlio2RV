@@ -59,7 +59,7 @@ K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
 
 ## 传感器参数
 
-在两份录包上，V65 和 MID-360 各保留自己的外参、话题和单位。两者均启用重力对齐与零速更新，近远分界为 3 m，每 3 个有效点保留 1 个。表内 `lio_builder` 参数的完整名称见 [V65 配置](../config/c01.yaml)、[通用配置](../config/mapping.yaml) 和 [C++ 默认值](../include/lio_builder/lio_builder.h)。
+在两份录包上，V65 和 MID-360 各保留自己的外参、话题和单位。两种 ROS 预设均默认启用[重力对齐](../README.md#重力对齐)与零速更新，近远分界为 3 m，每 3 个有效点保留 1 个。表内 `lio_builder` 参数的完整名称见 [V65 配置](../config/c01.yaml)、[通用配置](../config/mapping.yaml) 和 [C++ 默认值](../include/lio_builder/lio_builder.h)。
 
 | 参数 | V65 精细 | MID-360 通用 |
 | --- | ---: | ---: |
@@ -68,6 +68,7 @@ K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
 | `huber_delta`（m） | 0.01 | 0，关闭 |
 | `imu_gyro_cov` | 0.0004 | 0.01 |
 | `zupt.sigma`（m/s） | 0.01 | 0.03 |
+| `align_gravity`（启动时校正 roll 和 pitch） | `true`，由 c01.yaml 指定 | `true`，继承 mapping.yaml |
 
 V65 这组值在 `c01_new` 上调整过。若要在 MID-360 的 PointCloud2 数据上试用相同的五项参数，可以用下面的单次覆盖方式。它只影响本次启动，保留 [MID-360 输入配置](../config/mid360_bag.yaml)。先验证标定、精度与算力余量，再决定是否用于长期部署。
 

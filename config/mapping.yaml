@@ -34,6 +34,6 @@ odometry_node:
     lio_builder.zupt.min_samples: 20
     lio_builder.zupt.min_matched_points: 30
     lio_builder.move_thresh: 1.5
-    lio_builder.align_gravity: true
+    lio_builder.align_gravity: true   # align initial roll/pitch to gravity; false keeps the initial body axes
     lio_builder.imu_ext_rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     lio_builder.imu_ext_pos: [-0.011, -0.02329, 0.04412]

@@ -9,7 +9,7 @@ prefix="$root/install-k3"
 exe="$prefix/lib/fastlio2rv/odometry_node"
 fail() { echo "fastlio2RV: $*" >&2; exit 1; }
 usage() {
-  echo "Usage: bash tools/k3.sh build | run [c01|mid360_bag] [ROS arguments...] | replay BAG_DIR NEW_RESULT_DIR" >&2
+  echo "Usage: bash tools/k3.sh build | run [c01|mid360_bag] [ROS arguments...] | replay BAG_DIR NEW_RESULT_DIR [--align-gravity true|false]" >&2
   exit 2
 }
 
@@ -39,7 +39,8 @@ case "${1:-}" in
     [[ "$profile" == c01 || "$profile" == mid360_bag ]] || usage
     ;;
   replay)
-    [[ $# == 3 && -d "$2" && ! -e "$3" ]] || usage
+    [[ -d "$2" && ! -e "$3" ]] || usage
+    [[ $# == 3 || ( $# == 5 && "$4" == --align-gravity && ( "$5" == true || "$5" == false ) ) ]] || usage
     ;;
   *) usage ;;
 esac
@@ -68,7 +69,7 @@ fi
 export FASTRTPS_DEFAULT_PROFILES_FILE="$tools/local_shm.xml"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-96} ROS_LOCALHOST_ONLY=0
 taskset -c 6 python3 -B "$tools/replay.py" "$2" "$3" --exe "$exe" \
-  --x 4 --a 8 --continuous --stages "$K3_A100_STAGES"
+  --x 4 --a 8 --continuous --stages "$K3_A100_STAGES" "${@:4}"
 python3 -B "$tools/verify.py" "$3"
 grep -E 'K3_SPINE .*compact=[1-9][0-9]* dispatched=[1-9]' "$3/mapping.log" || fail 'No FP64 gain dispatch'
 grep -F 'K3_POOL stage=gain ' "$3/mapping.log" || fail 'No A100 gain workers'

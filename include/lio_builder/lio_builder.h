@@ -51,6 +51,8 @@ namespace fastlio
         double move_thresh = 1.5;
 
         bool extrinsic_est_en = false;
+        // Direct C++ callers opt in before construction. ROS presets default to true.
+        // Both modes estimate gravity and gyro bias from the stationary window.
         bool align_gravity = false;
     };
 

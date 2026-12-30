@@ -16,6 +16,6 @@
     lio_builder.near_resolution: 0.2   # near-field [m]
     lio_builder.huber_delta: 0.01      # point-to-plane residual [m]
     lio_builder.imu_gyro_cov: 0.0004
-    lio_builder.align_gravity: true
+    lio_builder.align_gravity: true   # overrides mapping.yaml for V65; applies at startup
     lio_builder.zupt.enabled: true
     lio_builder.zupt.sigma: 0.01       # zero-velocity observation [m/s]
