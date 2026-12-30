@@ -143,7 +143,9 @@ def pool(log, m, cap, tasks):
                 not any(bins[min(peak, len(stage)):]) and sum(stage.values()) == blocks and
                 sum(i * n for i, n in enumerate(bins, 1)) <= blocks, f'{name}: widths or block counts')
         if name == 'match':
-            require(count == calls and 64 * (blocks - calls) < points <= 64 * blocks, 'match workload')
+            hybrid = re.findall(r'K3_HYBRID host_match_blocks=(\d+)', log)
+            total = blocks + (int(hybrid[0]) if hybrid else 0)
+            require(count == calls and 64 * (total - calls) < points <= 64 * total, 'match workload')
         hist[name] = bins
     require(hist and hist.keys() == workers.keys() and log.count('K3_POOL ') == len(hist)
             and log.count('K3_WORK ') == sum(map(len, workers.values())), 'pool/worker record mismatch')

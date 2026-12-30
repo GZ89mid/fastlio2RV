@@ -14,8 +14,10 @@
 #include <memory>
 #include <mutex>
 #include <sched.h>
+#include <omp.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -127,12 +129,17 @@ struct Pool {
   std::array<Slot,8> slots;
   std::map<std::string,Stats> by_stage;
   unsigned cap=0,physical=0,idle=0,grants=0,releases=0,peak=0,live=0,cursor=0;
+  bool hybrid=false;
+  unsigned match_hosts=1;
+  unsigned long long host_blocks=0;
   bool closing=false;
   Clock::time_point retry{};
   std::thread reaper;
   Pool() {
     cap=setting("K3_A100_CORES",8,8);
     idle=setting("K3_A100_IDLE_MS",0,3600000);
+    hybrid=setting("K3_MATCH_HYBRID",0,1);
+    match_hosts=std::max(1u,setting("K3_MATCH_HOSTS",1,4));
     std::ifstream model("/proc/device-tree/model");
     std::string name;
     std::getline(model,name,'\0');
@@ -161,6 +168,7 @@ struct Pool {
   ~Pool() {
     { std::lock_guard<std::mutex> lk(mu); closing=true; available.notify_all(); }
     if (reaper.joinable()) reaper.join();
+    if (hybrid) std::fprintf(stderr,"K3_HYBRID host_match_blocks=%llu\n",host_blocks);
     for (const auto& entry:by_stage) {
       const auto& s=entry.second;
       const char* key=entry.first.c_str();
@@ -229,6 +237,27 @@ struct Pool {
       }
     } catch(...) { error=std::current_exception(); }
     if(local && !error) { execute(nullptr,&lanes[0]); ++started; }
+    std::size_t host=0;
+    if(hybrid && !local && !error && started && std::string_view(name)=="match") {
+      // On large scans the X100s can join the A100s on the irregular
+      // searches. Keep small scans on just the caller and the A100 lanes.
+      const int helpers=count>=32 ? std::min(int(match_hosts),omp_get_max_threads()) : 1;
+#pragma omp parallel num_threads(helpers) if(helpers>1) reduction(+:host)
+      {
+        try {
+          while(!b.stop.load(std::memory_order_relaxed)) {
+            const auto i=b.next.fetch_add(1,std::memory_order_relaxed);
+            if(i>=count) break;
+            ++host;
+            fn(i);
+          }
+        } catch(...) {
+          b.stop.store(true,std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lk(b.mu);
+          if(!error) error=std::current_exception();
+        }
+      }
+    }
     // Sleep on the host instead of polling the scheduler. sync() below
     // remains the lifetime barrier even for exceptions and rejected tiles.
     {
@@ -271,6 +300,8 @@ struct Pool {
         }
       }
       s.blocks+=completed;
+      host_blocks+=host;
+      completed+=host;
       available.notify_all();
     }
     if(error) std::rethrow_exception(error);

@@ -2,6 +2,8 @@
 #ifdef FASTLIO_K3_FRONT
 #include "k3_front_pool.hpp"
 #include "lio_builder/k3_stage_trace.hpp"
+#include <cstdlib>
+#include <cstring>
 #endif
 
 // #include <chrono>
@@ -9,6 +11,61 @@ namespace fastlio
 {
     namespace
     {
+#ifdef FASTLIO_K3_FRONT
+        bool realtime_match()
+        {
+            static const bool enabled = [] {
+                const char *s = std::getenv("K3_RT_MATCH");
+                return s && s[0] == '1' && s[1] == '\0';
+            }();
+            return enabled;
+        }
+
+        // esti_plane reads only these ordered XYZ values. Store the original
+        // FP64 result, never the float normal/residual in the point cloud.
+        struct PlaneEntry
+        {
+            Eigen::Vector4d plane;
+            float xyz[NUM_MATCH_POINTS][3];
+            bool valid = false;
+
+            bool matches(const PointVector &neighbors) const
+            {
+                if (!valid || neighbors.size() != NUM_MATCH_POINTS)
+                    return false;
+                for (int j = 0; j < NUM_MATCH_POINTS; ++j)
+                    if (std::memcmp(xyz[j], neighbors[j].data, sizeof(xyz[j])) != 0)
+                        return false;
+                return true;
+            }
+
+            void save(const PointVector &neighbors, const Eigen::Vector4d &fit)
+            {
+                for (int j = 0; j < NUM_MATCH_POINTS; ++j)
+                    std::memcpy(xyz[j], neighbors[j].data, sizeof(xyz[j]));
+                plane = fit;
+                valid = true;
+            }
+        };
+
+        // The synchronous filter callback receives this frame's entries from
+        // its calling thread. Each worker owns just the indices it processes.
+        struct ScanPlanes;
+        thread_local ScanPlanes *active_scan = nullptr;
+        struct ScanPlanes
+        {
+            ScanPlanes *previous = active_scan;
+            const LIOBuilder *owner;
+            std::vector<PlaneEntry> entries;
+            ScanPlanes(const LIOBuilder *builder, std::size_t n)
+                : owner(builder), entries(realtime_match() ? n : 0)
+            {
+                active_scan = this;
+            }
+            ~ScanPlanes() { active_scan = previous; }
+        };
+#endif
+
         // Match the manifold covariance reset used by the ESIKF after boxplus.
         void resetCovarianceAfterBoxplus(
             state_ikfom &state_before, state_ikfom &state_after,
@@ -130,7 +187,20 @@ namespace fastlio
     /**
      * @brief
      */
-    void LIOBuilder::mapping(const MeasureGroup &meas)
+    bool LIOBuilder::earlyPoseEnabled()
+    {
+#ifdef FASTLIO_K3_FRONT
+        static const bool enabled = [] {
+            const auto *s = std::getenv("K3_RT_POSE");
+            return s && std::strcmp(s, "1") == 0;
+        }();
+        return enabled;
+#else
+        return false;
+#endif
+    }
+
+    void LIOBuilder::mapping(const MeasureGroup &meas, const std::function<void()> &pose_ready)
     {
 #ifdef FASTLIO_K3_FRONT
         k3trace::Frame timing;
@@ -189,10 +259,12 @@ namespace fastlio
 
         if (status == Status::INITIALIZE)
         {
+            if (n == 0) return;
             // 初始化ikd_tree
             cloud_down_world_ = transformToWorld(cloud_down_lidar_);
             ikdtree_->Build(cloud_down_world_->points);
             status = Status::MAPPING;
+            if (pose_ready) pose_ready();
             return;
         }
 
@@ -206,8 +278,19 @@ namespace fastlio
         // auto tic = std::chrono::system_clock::now();
         double solve_H_time = 0;
         matched_points_ = 0;
+#ifdef FASTLIO_K3_FRONT
+        {
+            ScanPlanes planes(this, n);
+#endif
         kf_->update_iterated_dyn_share_modified(params_.plane_noise_variance, solve_H_time);
+#ifdef FASTLIO_K3_FRONT
+        }
+#endif
         updateZupt(meas);
+#ifdef FASTLIO_K3_FRONT
+        const auto after_update = k3trace::now();
+#endif
+        if (pose_ready) pose_ready();
         // auto toc = std::chrono::system_clock::now();
         // std::chrono::duration<double> duration = toc - tic;
         // std::cout << duration.count() * 1000 << std::endl;
@@ -225,7 +308,7 @@ namespace fastlio
             insert();
         if (k3trace::active)
             timing.print(meas.synced, after_imu - start, after_voxel - after_imu,
-                         before_update - before_trim, before_insert - before_update,
+                         before_update - before_trim, after_update - before_update,
                          k3trace::now() - before_insert);
 #endif
     }
@@ -381,10 +464,13 @@ namespace fastlio
         // insertion order, since tree updates affect later neighbor ties.
         std::vector<Decision> decisions;
         bool ready = false;
-        if (!params_.async_map_rebuild && k3front::enabled("insert"))
+        // "classify" alone leaves the following ordered writes on X100.
+        // An explicit "insert" (including "all") still owns the whole step.
+        const char *stage = k3front::enabled("insert") ? "insert" : "classify";
+        if (!params_.async_map_rebuild && k3front::enabled(stage))
         {
             decisions.resize(size);
-            ready = k3front::stage("insert", size, [&](int i) { decisions[i] = classify(i); }, 128);
+            ready = k3front::stage(stage, size, [&](int i) { decisions[i] = classify(i); }, 128);
         }
         for (int i = 0; i < size; ++i)
         {
@@ -409,7 +495,19 @@ namespace fastlio
         int size = cloud_down_lidar_->size();
 #ifdef FASTLIO_K3_FRONT
         const auto before_match = k3trace::now();
-        const auto match_point = [&](int i)
+        const bool fast = realtime_match();
+        auto *const planes = fast && active_scan && active_scan->owner == this &&
+                                     active_scan->entries.size() == cloud_down_lidar_->size()
+                                 ? active_scan->entries.data() : nullptr;
+        // The filter state is fixed for this iteration. Keep both matrix
+        // products separate and in their original order.
+        Eigen::Matrix3d rotation, extrinsic;
+        if (fast)
+        {
+            rotation = state.rot.toRotationMatrix();
+            extrinsic = state.offset_R_L_I.toRotationMatrix();
+        }
+        const auto project = [&](int i) -> Eigen::Vector3d
 #else
 #if defined(FASTLIO_PARALLEL_MATCH)
 #pragma omp parallel for schedule(static)
@@ -422,22 +520,54 @@ namespace fastlio
             PointType &point_body = cloud_down_lidar_->points[i];
             PointType &point_world = cloud_down_world_->points[i];
             Eigen::Vector3d point_body_vec(point_body.x, point_body.y, point_body.z);
-            Eigen::Vector3d point_world_vec = state.rot.toRotationMatrix() * (state.offset_R_L_I.toRotationMatrix() * point_body_vec + state.offset_T_L_I) + state.pos;
+            Eigen::Vector3d point_world_vec;
+#ifdef FASTLIO_K3_FRONT
+            if (fast)
+                point_world_vec = rotation * (extrinsic * point_body_vec + state.offset_T_L_I) + state.pos;
+            else
+#endif
+                point_world_vec = state.rot.toRotationMatrix() * (state.offset_R_L_I.toRotationMatrix() * point_body_vec + state.offset_T_L_I) + state.pos;
             point_world.x = point_world_vec(0);
             point_world.y = point_world_vec(1);
             point_world.z = point_world_vec(2);
             point_world.intensity = point_body.intensity;
 
+#ifdef FASTLIO_K3_FRONT
+            return point_world_vec;
+        };
+        // Random tree accesses have no reductions or filter side effects.
+        const auto search = [&](int i) {
+            const PointType &point_world = cloud_down_world_->points[i];
+#endif
             auto &points_near = nearest_points_[i];
             if (share_data.converge)
             {
+#ifdef FASTLIO_K3_FRONT
+                PlaneEntry *const entry = planes ? &planes[i] : nullptr;
+                if (entry)
+                    entry->valid = false;
+                // Nearest_Search resizes and overwrites every returned slot.
+                // No scratch buffer is shared by two simultaneous searches.
+                static thread_local std::vector<float> scratch;
+                std::vector<float> local;
+                auto &point_sq_dist = fast ? scratch : local;
+#else
                 std::vector<float> point_sq_dist;
+#endif
                 ikdtree_->Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, point_sq_dist);
                 if (points_near.size() >= NUM_MATCH_POINTS && point_sq_dist[NUM_MATCH_POINTS - 1] <= 5)
                     point_selected_flag_[i] = true;
                 else
                     point_selected_flag_[i] = false;
             }
+#ifdef FASTLIO_K3_FRONT
+        };
+        const auto residual = [&](int i, const Eigen::Vector3d &point_world_vec) {
+            auto &points_near = nearest_points_[i];
+            auto *entry = planes ? &planes[i] : nullptr;
+            const auto &p = cloud_down_lidar_->points[i];
+            const Eigen::Vector3d point_body_vec(p.x, p.y, p.z);
+#endif
             if (!point_selected_flag_[i])
 #ifdef FASTLIO_K3_FRONT
                 return;
@@ -449,13 +579,24 @@ namespace fastlio
             point_selected_flag_[i] = false;
 
             // 估计平面法向量，同时计算点面距离，计算的值存入intensity
+#ifdef FASTLIO_K3_FRONT
+            const bool reuse = entry && !share_data.converge && entry->matches(points_near);
+            if (reuse)
+                pabcd = entry->plane;
+            if (reuse || esti_plane(pabcd, points_near, 0.1))
+#else
             if (esti_plane(pabcd, points_near, 0.1))
+#endif
             {
                 double pd2 = pabcd(0) * point_world_vec(0) + pabcd(1) * point_world_vec(1) + pabcd(2) * point_world_vec(2) + pabcd(3);
                 // 和点面距离正相关，和点的远近距离负相关
                 double s = 1 - 0.9 * std::fabs(pd2) / std::sqrt(point_body_vec.norm());
                 if (s > 0.9)
                 {
+#ifdef FASTLIO_K3_FRONT
+                    if (entry && !reuse)
+                        entry->save(points_near, pabcd);
+#endif
                     point_selected_flag_[i] = true;
                     norm_vec_->points[i].x = pabcd(0);
                     norm_vec_->points[i].y = pabcd(1);
@@ -464,18 +605,38 @@ namespace fastlio
                 }
             }
         }
-
 #ifdef FASTLIO_K3_FRONT
         ;
-        // The tree is updated only after all per-index writes have joined.
-        // A cancelled or partially executed grid must never be retried.
-        if (params_.async_map_rebuild || !k3front::match(size, match_point))
-        {
+        // Default: no temporary storage. Hybrid work stealing gives X100
+        // and A100 disjoint point ranges. Optional host-only search puts
+        // the tree entirely on X100 between the two dense passes.
+        static const bool host_search = [] {
+            const auto *s = std::getenv("K3_RT_SEARCH");
+            return s && std::strcmp(s, "host") == 0;
+        }();
+        const auto pass = [&](const auto &op, bool on_host) {
+            if (on_host || params_.async_map_rebuild || !k3front::match(size, op))
+            {
 #if defined(FASTLIO_PARALLEL_MATCH)
 #pragma omp parallel for schedule(static)
 #endif
-            for (int i = 0; i < size; ++i)
-                match_point(i);
+                for (int i = 0; i < size; ++i) op(i);
+            }
+        };
+        if (host_search && share_data.converge && !params_.async_map_rebuild)
+        {
+            std::vector<Eigen::Vector3d> projected(size);
+            pass([&](int i) { projected[i] = project(i); }, false);
+            pass(search, true);
+            pass([&](int i) { residual(i, projected[i]); }, false);
+        }
+        else
+        {
+            pass([&](int i) {
+                const Eigen::Vector3d world = project(i);
+                search(i);
+                residual(i, world);
+            }, false);
         }
         if (k3trace::active)
             k3trace::active->match += k3trace::now() - before_match;

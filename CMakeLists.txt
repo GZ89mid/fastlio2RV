@@ -63,6 +63,12 @@ install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME}
 
 if(BUILD_TESTING)
   enable_testing()
+  if(FASTLIO_K3_FRONT)
+    add_executable(fast_tree_test tests/fast_tree_test.cpp)
+    target_link_libraries(fast_tree_test fastlio2npu_core)
+    target_compile_options(fast_tree_test PRIVATE -UNDEBUG)
+    add_test(NAME fast_tree_test COMMAND fast_tree_test)
+  endif()
   foreach(name IN ITEMS input_pipeline_test zupt_test gravity_initializer_test)
     add_executable(${name} tests/${name}.cpp)
     if(name STREQUAL "input_pipeline_test")

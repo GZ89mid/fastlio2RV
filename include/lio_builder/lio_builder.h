@@ -5,6 +5,7 @@
 #include "zupt.h"
 #include "ikd-Tree/ikd_Tree.h"
 #include <pcl/filters/voxel_grid.h>
+#include <functional>
 
 namespace fastlio
 {
@@ -58,7 +59,10 @@ namespace fastlio
     public:
         LIOBuilder(LioParams &params);
 
-        void mapping(const MeasureGroup &meas);
+        // The optional hook runs synchronously after the final filter state
+        // is available. The next scan still waits for every ordered map write.
+        void mapping(const MeasureGroup &meas, const std::function<void()> &pose_ready = {});
+        static bool earlyPoseEnabled();
 
         void sharedUpdateFunc(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data);
 

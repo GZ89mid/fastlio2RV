@@ -1,7 +1,9 @@
 #include "ros_input.h"
+#include <cstdlib>
+#include <exception>
+#include <thread>
 #ifdef FASTLIO_K3_FRONT
 #include <cstdio>
-#include <cstdlib>
 #include <time.h>
 
 namespace
@@ -70,8 +72,10 @@ LioParams readLioParams(rclcpp::Node &node)
     return p;
 }
 
-RosInput::RosInput(rclcpp::Node &node) : node_(node)
+RosInput::RosInput(rclcpp::Node &node, Mode mode) : node_(node)
 {
+    const char *rt = std::getenv("K3_RT_INPUT");
+    events_ = mode == Mode::EventCapable && rt && rt[0] == '1' && rt[1] == '\0';
     rate_ = node.declare_parameter<double>("local_rate", 20.0);
     if (!(rate_ > 0 && rate_ <= 1000.0))
         throw std::invalid_argument("local_rate must be in (0, 1000] Hz");
@@ -93,7 +97,8 @@ RosInput::RosInput(rclcpp::Node &node) : node_(node)
     else if (time_unit != "s")
         throw std::invalid_argument("point_time_unit must be s or ns");
 
-    input_group_ = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    // An event-mode input group is manually attached to its own executor.
+    input_group_ = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, !events_);
     rclcpp::SubscriptionOptions options;
     options.callback_group = input_group_;
     rclcpp::SensorDataQoS qos;
@@ -103,6 +108,7 @@ RosInput::RosInput(rclcpp::Node &node) : node_(node)
         imu_.topic, qos.keep_last(2000), [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             imu_.callback(std::move(msg));
+            notifyScan();
         }, options);
     if (type == "custom")
     {
@@ -114,6 +120,7 @@ RosInput::RosInput(rclcpp::Node &node) : node_(node)
 #ifdef FASTLIO_K3_FRONT
                 traceQueuedScan(lidar_);
 #endif
+                notifyScan();
             }, options);
 #else
         throw std::invalid_argument("CustomMsg requires rebuilding fastlio with livox_ros_driver2. "
@@ -128,26 +135,125 @@ RosInput::RosInput(rclcpp::Node &node) : node_(node)
 #ifdef FASTLIO_K3_FRONT
                 traceQueuedScan(lidar_);
 #endif
+                notifyScan();
             }, options);
     else
         throw std::invalid_argument("lidar_type must be custom or pointcloud2");
 }
 
+// Both checks run under queue_mutex_. The predicate is level-triggered so an
+// arrival during a service or a long map update is still seen at the next wait.
+bool RosInput::scanReady() const
+{
+    return !lidar_.buffer.empty() && !imu_.buffer.empty() &&
+           imu_.buffer.back().timestamp >= lidar_.buffer.front().end;
+}
+
+void RosInput::notifyScan()
+{
+    if (!events_ || !scanReady()) return;
+#ifdef FASTLIO_K3_FRONT
+    static const bool log = [] {
+        const char *s = std::getenv("K3_TRACE");
+        return s && std::string(s) == "1";
+    }();
+    if (log && last_ready_ != lidar_.buffer.front().end)
+    {
+        last_ready_ = lidar_.buffer.front().end;
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        std::fprintf(stderr, "K3_READY end_ns=%lld ready_ns=%lld imu=%zu\n",
+                     static_cast<long long>(last_ready_ * 1e9),
+                     ts.tv_sec * 1000000000LL + ts.tv_nsec, imu_.received_count);
+    }
+#endif
+    scan_ready_.notify_one();
+}
+
+void RosInput::spinEvents(const std::function<void(const MeasureGroup &)> &on_scan)
+{
+    const auto base = node_.get_node_base_interface();
+    rclcpp::ExecutorOptions options;
+    options.context = base->get_context();
+    // ROS 2 Humble stores a shared, mutable wait-set memory strategy in
+    // ExecutorOptions. Never pass the same strategy to concurrent executors.
+    rclcpp::ExecutorOptions service_options;
+    service_options.context = options.context;
+    rclcpp::executors::SingleThreadedExecutor receiver(options), services(service_options);
+    receiver.add_callback_group(input_group_, base);
+    services.add_node(base);
+    RCLCPP_INFO(node_.get_logger(), "K3_RT_INPUT enabled, event-driven scans, serialized services");
+
+    bool stopped = false;
+    std::exception_ptr processing_error, receiver_error;
+    // This thread inherits the process's X100 affinity. Only the receiver
+    // executes the IMU and LiDAR subscriptions. All other callbacks, including
+    // map saving, run on the processing thread between scans.
+    std::thread processing([&] {
+        try
+        {
+            while (rclcpp::ok(options.context))
+            {
+                services.spin_some();
+                {
+                    std::unique_lock<std::mutex> lock(queue_mutex_);
+                    // A quiet sensor must not block service requests forever.
+                    // The timeout pumps services only. No polling of syncPackage.
+                    const bool ready = scan_ready_.wait_for(lock, std::chrono::milliseconds(100),
+                                                           [&] { return stopped || scanReady(); });
+                    if (stopped || !rclcpp::ok(options.context)) break;
+                    if (!ready || !group_.syncPackage(imu_, lidar_)) continue;
+                }
+                on_scan(group_);
+            }
+        }
+        catch (...)
+        {
+            processing_error = std::current_exception();
+            // Also wakes the receiver if the error precedes its first spin.
+            options.context->shutdown("FASTLIO scan processing failed");
+        }
+    });
+    try
+    {
+        receiver.spin();
+    }
+    catch (...)
+    {
+        receiver_error = std::current_exception();
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stopped = true;
+    }
+    scan_ready_.notify_one();
+    processing.join();
+    if (processing_error) std::rethrow_exception(processing_error);
+    if (receiver_error) std::rethrow_exception(receiver_error);
+}
+
 void RosInput::spin(std::function<void(const MeasureGroup &)> on_scan)
 {
-    const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::duration<double>(1.0 / rate_));
-    auto timer = node_.create_wall_timer(period, [this, &on_scan]() {
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (!group_.syncPackage(imu_, lidar_))
-                return;
-        }
-        on_scan(group_);
-    });
-    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
-    executor.add_node(node_.get_node_base_interface());
-    executor.spin();
+    if (events_)
+    {
+        spinEvents(on_scan);
+    }
+    else
+    {
+        const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(1.0 / rate_));
+        auto timer = node_.create_wall_timer(period, [this, &on_scan]() {
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                if (!group_.syncPackage(imu_, lidar_))
+                    return;
+            }
+            on_scan(group_);
+        });
+        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        executor.add_node(node_.get_node_base_interface());
+        executor.spin();
+    }
     RCLCPP_INFO(node_.get_logger(), "Input totals: lidar=%zu imu=%zu synced=%zu pending_scans=%zu",
                 lidar_.received_count, imu_.received_count, group_.synced, lidar_.buffer.size());
 }

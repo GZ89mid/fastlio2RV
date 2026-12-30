@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "ros_input.h"
+#include "lio_builder/pose_output.hpp"
 #ifdef FASTLIO_K3_FRONT
 #include "lio_builder/k3_stage_trace.hpp"
 #include <time.h>
@@ -57,7 +58,7 @@ void saveLocalMap(fastlio::LIOBuilder &lio, const std::string &file)
 
 void run(const rclcpp::Node::SharedPtr &node)
 {
-    fastlio::RosInput input(*node);
+    fastlio::RosInput input(*node, fastlio::RosInput::Mode::EventCapable);
     auto params = fastlio::readLioParams(*node);
     const auto local = node->declare_parameter<std::string>("local_frame", "local");
     const auto body = node->declare_parameter<std::string>("body_frame", "body");
@@ -76,26 +77,41 @@ void run(const rclcpp::Node::SharedPtr &node)
     const auto body_cloud = node->create_publisher<sensor_msgs::msg::PointCloud2>("body_cloud", qos);
     const auto local_cloud = node->create_publisher<sensor_msgs::msg::PointCloud2>("local_cloud", qos);
     std::size_t poses = 0;
+    fastlio::PoseOutput output;
 
     input.spin([&](const MeasureGroup &meas) {
+        const auto epoch = std::chrono::steady_clock::now();
 #ifdef FASTLIO_K3_FRONT
         const auto begin = traceTime();
+        long long mapped = 0, published = 0;
 #endif
-        lio.mapping(meas);
-#ifdef FASTLIO_K3_FRONT
-        const auto mapped = traceTime();
-#endif
-        if (lio.currentStatus() == fastlio::Status::INITIALIZE) return;
-
         const double stamp = meas.lidar_time_end;
-        const auto state = lio.currentState();
-        const Eigen::Matrix3d rot = state.rot.toRotationMatrix();
-        tf.sendTransform(eigen2Transform(rot, state.pos, local, body, stamp));
-        odom->publish(eigen2Odometry(rot, state.pos, local, body, stamp));
+        bool emitted = false;
+        const auto publish = [&] {
 #ifdef FASTLIO_K3_FRONT
-        const auto published = traceTime();
+            mapped = traceTime();
 #endif
-        ++poses;
+            const auto state = lio.currentState();
+            const Eigen::Matrix3d rot = state.rot.toRotationMatrix();
+            output.publish(meas.synced, stamp, epoch,
+                [&tf, odom, transform=eigen2Transform(rot, state.pos, local, body, stamp),
+                 msg=eigen2Odometry(rot, state.pos, local, body, stamp)] {
+                    tf.sendTransform(transform);
+                    odom->publish(msg);
+                });
+#ifdef FASTLIO_K3_FRONT
+            published = traceTime();
+#endif
+            ++poses;
+            emitted = true;
+        };
+        if (lio.earlyPoseEnabled()) lio.mapping(meas, publish);
+        else
+        {
+            lio.mapping(meas);
+            if (lio.currentStatus() != fastlio::Status::INITIALIZE) publish();
+        }
+        if (!emitted) return;
         if (body_cloud->get_subscription_count())
             body_cloud->publish(pcl2msg(lio.cloudUndistortedBody(), body, stamp));
         if (local_cloud->get_subscription_count())
@@ -107,6 +123,7 @@ void run(const rclcpp::Node::SharedPtr &node)
 #endif
     });
 
+    output.finish();
     RCLCPP_INFO(node->get_logger(), "ZUPT updates: %zu", lio.zuptCount());
     RCLCPP_INFO(node->get_logger(), "Odometry totals: poses=%zu", poses);
     if (!file.empty()) saveLocalMap(lio, file);

@@ -82,7 +82,7 @@ def main():
          '-p','local_rate:=100.0']
     if not args.no_map: cmd+=['-p','save_local_pcd:='+str(out/'local.pcd')]
     (out/'run.json').write_text(json.dumps(dict(cmd=cmd,bag=str(dbfile),x=args.x,a=a,continuous=args.continuous,
-        frames=args.frames,env={k:v for k,v in env.items() if k.startswith(('K3_','OMP_','OPENBLAS_','ROS_DOMAIN'))}),indent=2))
+        frames=args.frames,env={k:v for k,v in env.items() if k.startswith(('K3_','OMP_','OPENBLAS_','ROS_DOMAIN','ROS_LOCALHOST','FASTRTPS_DEFAULT_PROFILES_FILE'))}),indent=2))
     rclpy.init(args=[])
     node=rclpy.create_node('fastlio2npu_replay')
     lidar=node.create_publisher(PointCloud2,base+'lidar',50)
@@ -159,6 +159,13 @@ def main():
         while time.monotonic()<deadline and (len(poses)<len(scans)-11 or len(tfs)<len(poses)):
             if args.continuous and poses and time.monotonic_ns()-poses[-1][1]>7e9: break
             spin()
+        if env.get('K3_RT_POSE')=='1' and len(poses)==len(scans)-11:
+            # The state is final before ordered map insertion. Count the
+            # complete last update in the processor-time window as well.
+            token=f'K3_FRAME synced={len(scans)} '.encode()
+            while token not in (out/'mapping.log').read_bytes():
+                if time.monotonic()>=deadline: raise RuntimeError('incomplete final map update')
+                spin(.005)
         end_cpu=sum(ps.cpu_times()[:2])
         wall=time.monotonic()-start
         sample(proc.pid,wall,threads,ai,mask)
@@ -210,7 +217,7 @@ def main():
         cpu_s=cpu,ai_s=ai_s,x100_s=cpu-ai_s,mean_x100=(cpu-ai_s)/wall,
         peak_mib=max(rss)/2**20,odom_sha=sha('slam_odom.csv'),map_sha=sha('local.pcd'),
         queue_errors=text.count('queue full'),received=list(map(int,totals.groups())) if totals else None,
-        **{f'p{q}_ms':times[math.ceil(len(times)*q/100)-1] for q in [50,95,99,100]})
+        **{f'p{q}_ms':times[math.ceil(len(times)*q/100)-1] if times else None for q in [50,95,99,100]})
     (out/'metrics.json').write_text(json.dumps(summary,indent=2))
     print(json.dumps(summary),flush=True)
     if not valid: raise SystemExit(2)

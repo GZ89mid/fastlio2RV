@@ -74,10 +74,20 @@ public:
         // child updates before permitting a concurrent search to skip it.
         std::atomic<bool> need_push_down_to_left{false};
         std::atomic<bool> need_push_down_to_right{false};
+        unsigned char height = 1;
 #else
         bool need_push_down_to_left = false;
         bool need_push_down_to_right = false;
 #endif
+        bool pending_push() const
+        {
+#ifdef FASTLIO_K3_FRONT
+            return need_push_down_to_left.load(std::memory_order_acquire) ||
+                   need_push_down_to_right.load(std::memory_order_acquire);
+#else
+            return need_push_down_to_left || need_push_down_to_right;
+#endif
+        }
         bool working_flag = false;
         pthread_mutex_t push_down_mutex_lock;
         float node_range_x[2], node_range_y[2], node_range_z[2];
@@ -210,6 +220,19 @@ public:
     };
 
 private:
+#ifdef FASTLIO_K3_FRONT
+    // Only synchronous maps allow queries to borrow immutable node pointers.
+    bool fast_query_ = false, local_rebalance_ = false, pending_cleanup_ = false;
+    unsigned long long deferred_ = 0, emergency_ = 0, cleaned_ = 0;
+    int local_limit = 4096;
+    int cleanup_cursor_ = 0;
+    void flatten_and_free(KD_TREE_NODE *node);
+    void insert_sync(KD_TREE_NODE **root, const PointType &point, int father_axis);
+    static constexpr int depth_limit = 48;
+    bool compact_deleted(KD_TREE_NODE **root, int &visits, int offset);
+    struct NeighborHeap;
+    void search_five(KD_TREE_NODE *root, const PointType &point, NeighborHeap &heap, float max_sq);
+#endif
     // Multi-thread Tree Rebuild
     bool termination_flag = false;
     bool rebuild_flag = false;
@@ -242,24 +265,24 @@ private:
     void Test_Lock_States(KD_TREE_NODE *root);
     void BuildTree(KD_TREE_NODE **root, int l, int r, PointVector &Storage);
     void Rebuild(KD_TREE_NODE **root);
-    int Delete_by_range(KD_TREE_NODE **root, BoxPointType boxpoint, bool allow_rebuild, bool is_downsample);
-    void Delete_by_point(KD_TREE_NODE **root, PointType point, bool allow_rebuild);
-    void Add_by_point(KD_TREE_NODE **root, PointType point, bool allow_rebuild, int father_axis);
-    void Add_by_range(KD_TREE_NODE **root, BoxPointType boxpoint, bool allow_rebuild);
-    void Search(KD_TREE_NODE *root, int k_nearest, PointType point, MANUAL_HEAP &q, float max_dist); //priority_queue<PointType_CMP>
-    void Search_by_range(KD_TREE_NODE *root, BoxPointType boxpoint, PointVector &Storage);
-    void Search_by_radius(KD_TREE_NODE *root, PointType point, float radius, PointVector &Storage);
+    int Delete_by_range(KD_TREE_NODE **root, const BoxPointType &boxpoint, bool allow_rebuild, bool is_downsample);
+    void Delete_by_point(KD_TREE_NODE **root, const PointType &point, bool allow_rebuild);
+    void Add_by_point(KD_TREE_NODE **root, const PointType &point, bool allow_rebuild, int father_axis);
+    void Add_by_range(KD_TREE_NODE **root, const BoxPointType &boxpoint, bool allow_rebuild);
+    void Search(KD_TREE_NODE *root, int k_nearest, const PointType &point, MANUAL_HEAP &q, float max_dist); //priority_queue<PointType_CMP>
+    void Search_by_range(KD_TREE_NODE *root, const BoxPointType &boxpoint, PointVector &Storage);
+    void Search_by_radius(KD_TREE_NODE *root, const PointType &point, float radius, PointVector &Storage);
     bool Criterion_Check(KD_TREE_NODE *root);
     void Push_Down(KD_TREE_NODE *root);
     void Update(KD_TREE_NODE *root);
     void delete_tree_nodes(KD_TREE_NODE **root);
     void downsample(KD_TREE_NODE **root);
-    bool same_point(PointType a, PointType b);
-    float calc_dist(PointType a, PointType b);
-    float calc_box_dist(KD_TREE_NODE *node, PointType point);
-    static bool point_cmp_x(PointType a, PointType b);
-    static bool point_cmp_y(PointType a, PointType b);
-    static bool point_cmp_z(PointType a, PointType b);
+    bool same_point(const PointType &a, const PointType &b);
+    float calc_dist(const PointType &a, const PointType &b);
+    float calc_box_dist(KD_TREE_NODE *node, const PointType &point);
+    static bool point_cmp_x(const PointType &a, const PointType &b);
+    static bool point_cmp_y(const PointType &a, const PointType &b);
+    static bool point_cmp_z(const PointType &a, const PointType &b);
 
 public:
     KD_TREE(float delete_param = 0.5, float balance_param = 0.6, float box_length = 0.2, bool async_rebuild = true);

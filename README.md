@@ -10,8 +10,10 @@
 source /opt/ros/humble/setup.bash
 bash tools/build.sh
 source install/local_setup.bash
-K3_A100_CORES=8 K3_A100_STAGES=all OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
-  ros2 launch fastlio2npu odometry.launch.py profile:=c01 local_rate:=100.0
+K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
+  K3_RT_INPUT=1 K3_RT_MATCH=1 K3_RT_TREE=exact K3_RT_POSE=1 \
+  K3_MATCH_HYBRID=1 K3_MATCH_HOSTS=3 OMP_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE \
+  taskset -c 0-3 ros2 launch fastlio2npu odometry.launch.py profile:=c01 local_rate:=100.0
 ```
 
 上述启动命令等待外部输入。普通 ROS 工作区也可用 `colcon build --packages-select fastlio2npu` 构建。完全关闭 SpeRT 时使用 `FASTLIO_K3_FRONT=OFF BUILD_DIR="$PWD/build-cpu" INSTALL_DIR="$PWD/install-cpu" bash tools/build.sh`。工具脚本在 K3 上以 RV64GC 编译前端并关闭自动向量化。外部库可能采用各自的优化。
@@ -34,13 +36,46 @@ K3_A100_CORES=8 K3_A100_STAGES=all OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
 | `K3_A100_CORES` | 全进程硬上限 0 至 8，0 关闭，auto 最多八核。仅设置这个变量就可启用前端。两种核数变量均未设置时前端保留 CPU 路径 |
 | `K3_FRONT_CORES` | 前端上限 0 至 8 或 auto，服从进程上限。auto 根据匹配时间滑动估计调节工作核数。sweep 仅用于按调用轮换宽度的诊断 |
 | `K3_MATCH_TARGET_US` | auto 匹配的软目标，默认 14000 微秒。不会截断迭代、取消匹配或丢弃输入 |
-| `K3_A100_STAGES` | 默认 match。逗号分隔，无空格，可用 match、jacobian、deskew、voxel、insert、rebuild 或 all |
+| `K3_A100_STAGES` | 默认 match。逗号分隔，无空格，可用 match、jacobian、deskew、voxel、insert、rebuild、classify 或 all |
 | `K3_A100_IDLE_MS` | 默认 0，持有已获授权直至进程退出。正数启用空闲回收，扫描周期约为阈值的一半。多进程共用时可从 400 开始实测 |
 | `K3_TRACE=1` | 记录输入队列与逐帧各阶段的单调时钟时间。退出时的 K3_POOL 报告 1 至 8 核调用次数，K3_WORK 报告实际核、任务 ID 和处理块数 |
 
 传感器时间、原有点云类型、迭代判据、有效点收集顺序和滤波公式保持不变。IMU 积分在 X100 上执行。去畸变按 IMU 时间段、近邻查询和雅可比按点并行。PCL 体素化和地图写入保持串行顺序，可交给任意一个空闲 A100。地图点分类、超过阈值的独立左右子树可进一步并行。使用同步重建，原始异步重建路径不并行迁移查询或树操作。A100 执行 RISC-V 代码，前端没有引入 IME 半精度近似。
 
 多进程采用 Linux 抽象 Unix 域套接字作非阻塞容量计数，退出时自动释放。只对同一网络命名空间中使用本版库的进程有效。SpeRT 决定物理核。无关程序使用独立运行库时仍可能发生仲裁等待，无法保证硬实时。使用 `bash tools/contention.sh /tmp/新的测试目录` 比较持有授权和空闲回收。嵌套阶段的任务耗时会重叠，不能相加得到总核秒。
+
+## 持续 10 Hz 与数值一致性
+
+上面的启动命令保留原树布局。长时间运行可能发生整棵子树同步重建，不能承诺 100 ms 截止时间。以下为 K3 上单独评估的低抖动方案。
+
+| 设置 | 作用 |
+| --- | --- |
+| `K3_RT_INPUT=1` | 独立接收执行器。扫描和 IMU 齐备后唤醒建图线程。服务与建图串行，保留原同步判据和队列容量 |
+| `K3_RT_MATCH=1` | 同一帧内复用不变的旋转和已拟合的 FP64 平面。重新搜索或近邻次序与 XYZ 改变时重新拟合，每次都重算残差 |
+| `K3_MATCH_HYBRID=1`、`K3_MATCH_HOSTS=3` | A100 并行处理匹配时允许 X100 协作。至少 32 个块才增加主机线程。主机工人总数上限为 1 至 4，受 OpenMP 上限约束 |
+| `K3_RT_SEARCH=host` | 分开投影、树查询、残差三步，强制所有树查询留在 X100，另外两步仍可并行。未设置时由混合任务按不重叠的点块调度 |
+| `K3_A100_STAGES=match,deskew,jacobian,classify` | 逐点匹配、去畸变、雅可比和入图分类可用 A100。PCL 体素、滤波、按序写树和重建留 X100。仅指定 classify 时不卸载写树，insert 或 all 会包含分类并卸载写树 |
+| `K3_RT_TREE=exact` | 同步树使用轻量近邻堆、复用缓冲和有序回收。保留原重建触发条件和树布局 |
+| `K3_RT_TREE=1`、`K3_TREE_LIMIT=256` | 试验局部重平衡。阈值可取 32 至 4096，默认 4096。较大的枝保留有效点并继续在小枝内维护，深度达到 48 时仍可触发大重建。树形、等距点顺序和后续估计可能变化，与 exact 单独对照 |
+| `K3_RT_POSE=1` | 初始化建图或本次滤波及 ZUPT 完成后立即提交真实估计。保序写树仍在下帧之前完成 |
+| `K3_POSE_DELAY_MS=65` | 可选独立发布线程，按首个有效扫描的处理起点和传感器时间差设定发布时间。0 直接发布，允许 1 至 99。迟到的真实结果立即发，不外推、插值或补发旧位姿。等待计入延迟。仅用于连续输入 |
+
+同机验证时，可让播放器和建图进程使用同一份 Fast DDS 共享内存配置。该 XML 只用于本机，不适合跨机网络输入。保持原始 IMU、点数、扫描频率、迭代次数、滤波与写入次序。延迟从点云发出前到收到对应位姿，不含雷达自身一帧采集时间。手动启用的 65 ms 是相位目标，不能当作一项无成本的计算优化。
+
+```bash
+source /opt/ros/humble/setup.bash
+export C01="$HOME/k3_slam/ws/src/fastlio/rosbag/c01_new"
+export ROS_DOMAIN_ID=96 ROS_LOCALHOST_ONLY=0 FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/tools/local_shm.xml"
+export K3_RT_INPUT=1 K3_RT_MATCH=1 K3_RT_POSE=1 K3_RT_TREE=1 K3_TREE_LIMIT=256
+export K3_MATCH_HYBRID=1 K3_MATCH_HOSTS=3 K3_POSE_DELAY_MS=65
+id="live_$(date +%s)"
+taskset -c 6 python3 -B tools/replay.py "$C01" "results/$id" --x 4 --a 8 \
+  --stages match,deskew,jacobian,classify --continuous
+python3 -B tools/verify.py "results/$id"
+python3 -B tools/cadence.py "results/$id" --strict --gap-tolerance-ms 5
+```
+
+严格模式检查每帧真实发布时间间隔为 100 ± 5 ms，单帧发布和接收延迟均不超过 100 ms。该容差为可调的软实时测试条件。另看接收间隔、实际输入间隔、排队峰值、迟到次数和原始日志。启用独立发布时 K3_FRAME 中 published_ns 是提交时刻，K3_OUTPUT 才是实际发布完成时间。结束时把最后一帧写图计入核秒。可以用同一树设置的 `--a 0` 做纯 X100 对照。用相同录包和不同输出目录调用 verify.py 同时核对两次完整轨迹和局部地图。运行下文的旧基准请另开终端，避免继承实时测试配置。
 
 ## 回放与验证
 

@@ -2,6 +2,8 @@
 #ifdef FASTLIO_K3_FRONT
 #include "lio_builder/k3_stage_trace.hpp"
 #include "../../src/lio_builder/k3_front_pool.hpp"
+#include <cstdlib>
+#include <cstring>
 #endif
 
 /*
@@ -18,6 +20,19 @@ KD_TREE<PointType>::KD_TREE(float delete_param, float balance_param, float box_l
     balance_criterion_param = balance_param;
     downsample_size = box_length;
     termination_flag = false;
+#ifdef FASTLIO_K3_FRONT
+    const char *mode = std::getenv("K3_RT_TREE");
+    local_rebalance_ = !async_rebuild_ && mode && std::strcmp(mode, "1") == 0;
+    if (local_rebalance_)
+        if (const char *value = std::getenv("K3_TREE_LIMIT"))
+        {
+            char *end = nullptr;
+            const long limit = std::strtol(value, &end, 10);
+            if (end != value && *end == 0)
+                local_limit = int(std::max(32L, std::min(4096L, limit)));
+        }
+    fast_query_ = local_rebalance_ || (!async_rebuild_ && mode && std::strcmp(mode, "exact") == 0);
+#endif
     start_thread();
 }
 
@@ -25,6 +40,13 @@ template <typename PointType>
 KD_TREE<PointType>::~KD_TREE()
 {
     stop_thread();
+#ifdef FASTLIO_K3_FRONT
+    if (fast_query_ && Root_Node)
+        std::fprintf(stderr, "K3_TREE mode=%s nodes=%d valid=%d height=%u deferred=%llu emergency=%llu cleaned=%llu\n",
+                     local_rebalance_ ? "1" : "exact", Root_Node->TreeSize,
+                     Root_Node->TreeSize - Root_Node->invalid_point_num,
+                     static_cast<unsigned>(Root_Node->height), deferred_, emergency_, cleaned_);
+#endif
     Delete_Storage_Disabled = true;
     delete_tree_nodes(&Root_Node);
     if (STATIC_ROOT_NODE)
@@ -67,8 +89,16 @@ void KD_TREE<PointType>::InitTreeNode(KD_TREE_NODE *root)
     root->down_del_num = 0;
     root->point_deleted = false;
     root->tree_deleted = false;
+#ifdef FASTLIO_K3_FRONT
+    root->need_push_down_to_left.store(false, std::memory_order_relaxed);
+#else
     root->need_push_down_to_left = false;
+#endif
+#ifdef FASTLIO_K3_FRONT
+    root->need_push_down_to_right.store(false, std::memory_order_relaxed);
+#else
     root->need_push_down_to_right = false;
+#endif
     root->point_downsample_deleted = false;
     root->working_flag = false;
     pthread_mutex_init(&(root->push_down_mutex_lock), NULL);
@@ -438,9 +468,128 @@ void KD_TREE<PointType>::Build(PointVector point_cloud)
     Root_Node = STATIC_ROOT_NODE->left_son_ptr;
 }
 
+#ifdef FASTLIO_K3_FRONT
+// FASTLIO uses five neighbours. Retain MANUAL_HEAP's comparison and exact
+// sequence of pop/push operations, but move references rather than PCL points.
+template <typename PointType>
+struct KD_TREE<PointType>::NeighborHeap
+{
+    struct Entry
+    {
+        const PointType *p;
+        float dist;
+        bool operator<(const Entry &other) const
+        {
+            if (fabs(dist - other.dist) < 1e-10)
+                return p->x < other.p->x;
+            return dist < other.dist;
+        }
+    };
+    Entry items[5];
+    int count = 0;
+    void pop()
+    {
+        Entry last = items[--count];
+        int index = 0;
+        for (int child = 1; child < count; child = 2 * index + 1)
+        {
+            if (child + 1 < count && items[child] < items[child + 1])
+                ++child;
+            if (!(last < items[child]))
+                break;
+            items[index] = items[child];
+            index = child;
+        }
+        items[index] = last;
+    }
+    void push(const PointType &point, float dist)
+    {
+        if (count == 5)
+            pop();
+        const Entry entry{&point, dist};
+        int index = count++;
+        while (index)
+        {
+            const int parent = (index - 1) / 2;
+            if (!(items[parent] < entry))
+                break;
+            items[index] = items[parent];
+            index = parent;
+        }
+        items[index] = entry;
+    }
+};
+
+template <typename PointType>
+void KD_TREE<PointType>::search_five(KD_TREE_NODE *root, const PointType &point,
+                                     NeighborHeap &heap, float max_sq)
+{
+    // Only the synchronous tree enters here. The caller has already checked
+    // this node's bounding box. Concurrent readers may propagate lazy flags.
+    if (root->tree_deleted)
+        return;
+    if (root->pending_push())
+    {
+        pthread_mutex_lock(&root->push_down_mutex_lock);
+        Push_Down(root);
+        pthread_mutex_unlock(&root->push_down_mutex_lock);
+    }
+    if (!root->point_deleted)
+    {
+        const float d = calc_dist(point, root->point);
+        if (d <= max_sq && (heap.count < 5 || d < heap.items[0].dist))
+            heap.push(root->point, d);
+    }
+    auto *left = root->left_son_ptr;
+    auto *right = root->right_son_ptr;
+    const float dl = calc_box_dist(left, point);
+    const float dr = calc_box_dist(right, point);
+    // Keep the left-first tie rule and recheck the second branch against the
+    // updated heap. Do not recompute the same child box on recursive entry.
+    if (heap.count < 5 || (dl < heap.items[0].dist && dr < heap.items[0].dist))
+    {
+        const bool left_first = dl <= dr;
+        auto *first = left_first ? left : right;
+        auto *second = left_first ? right : left;
+        const float first_dist = left_first ? dl : dr;
+        const float second_dist = left_first ? dr : dl;
+        if (first && first_dist <= max_sq)
+            search_five(first, point, heap, max_sq);
+        if (second && second_dist <= max_sq && (heap.count < 5 || second_dist < heap.items[0].dist))
+            search_five(second, point, heap, max_sq);
+    }
+    else
+    {
+        if (left && dl <= max_sq && dl < heap.items[0].dist)
+            search_five(left, point, heap, max_sq);
+        if (right && dr <= max_sq && dr < heap.items[0].dist)
+            search_five(right, point, heap, max_sq);
+    }
+}
+#endif
+
 template <typename PointType>
 void KD_TREE<PointType>::Nearest_Search(PointType point, int k_nearest, PointVector &Nearest_Points, vector<float> &Point_Distance, float max_dist)
 {
+#ifdef FASTLIO_K3_FRONT
+    if (fast_query_ && k_nearest == 5)
+    {
+        NeighborHeap heap;
+        const float max_sq = max_dist * max_dist;
+        if (Root_Node && calc_box_dist(Root_Node, point) <= max_sq)
+            search_five(Root_Node, point, heap, max_sq);
+        Nearest_Points.resize(heap.count);
+        Point_Distance.resize(heap.count);
+        while (heap.count)
+        {
+            const int index = heap.count - 1;
+            Nearest_Points[index] = *heap.items[0].p;
+            Point_Distance[index] = heap.items[0].dist;
+            heap.pop();
+        }
+        return;
+    }
+#endif
     MANUAL_HEAP q(2 * k_nearest);
     q.clear();
     if (Rebuild_Ptr == nullptr || *Rebuild_Ptr != Root_Node)
@@ -494,8 +643,6 @@ void KD_TREE<PointType>::Radius_Search(PointType point, const float radius, Poin
 template <typename PointType>
 int KD_TREE<PointType>::Add_Points(PointVector &PointToAdd, bool downsample_on)
 {
-    int NewPointSize = PointToAdd.size();
-    int tree_size = size();
     BoxPointType Box_of_Point;
     PointType downsample_result, mid_point;
     bool downsample_switch = downsample_on && DOWNSAMPLE_SWITCH;
@@ -514,7 +661,12 @@ int KD_TREE<PointType>::Add_Points(PointVector &PointToAdd, bool downsample_on)
             mid_point.x = Box_of_Point.vertex_min[0] + (Box_of_Point.vertex_max[0] - Box_of_Point.vertex_min[0]) / 2.0;
             mid_point.y = Box_of_Point.vertex_min[1] + (Box_of_Point.vertex_max[1] - Box_of_Point.vertex_min[1]) / 2.0;
             mid_point.z = Box_of_Point.vertex_min[2] + (Box_of_Point.vertex_max[2] - Box_of_Point.vertex_min[2]) / 2.0;
-            PointVector().swap(Downsample_Storage);
+#ifdef FASTLIO_K3_FRONT
+            if (fast_query_)
+                Downsample_Storage.clear();
+            else
+#endif
+                PointVector().swap(Downsample_Storage);
             Search_by_range(Root_Node, Box_of_Point, Downsample_Storage);
             min_dist = calc_dist(PointToAdd[i], mid_point);
             downsample_result = PointToAdd[i];
@@ -533,7 +685,12 @@ int KD_TREE<PointType>::Add_Points(PointVector &PointToAdd, bool downsample_on)
                 {
                     if (Downsample_Storage.size() > 0)
                         Delete_by_range(&Root_Node, Box_of_Point, true, true);
-                    Add_by_point(&Root_Node, downsample_result, true, Root_Node->division_axis);
+#ifdef FASTLIO_K3_FRONT
+                    if (fast_query_)
+                        insert_sync(&Root_Node, downsample_result, Root_Node ? Root_Node->division_axis : 2);
+                    else
+#endif
+                        Add_by_point(&Root_Node, downsample_result, true, Root_Node->division_axis);
                     tmp_counter++;
                 }
             }
@@ -567,7 +724,12 @@ int KD_TREE<PointType>::Add_Points(PointVector &PointToAdd, bool downsample_on)
         {
             if (Rebuild_Ptr == nullptr || *Rebuild_Ptr != Root_Node)
             {
-                Add_by_point(&Root_Node, PointToAdd[i], true, Root_Node->division_axis);
+#ifdef FASTLIO_K3_FRONT
+                if (fast_query_)
+                    insert_sync(&Root_Node, PointToAdd[i], Root_Node ? Root_Node->division_axis : 2);
+                else
+#endif
+                    Add_by_point(&Root_Node, PointToAdd[i], true, Root_Node->division_axis);
             }
             else
             {
@@ -586,6 +748,18 @@ int KD_TREE<PointType>::Add_Points(PointVector &PointToAdd, bool downsample_on)
             }
         }
     }
+#ifdef FASTLIO_K3_FRONT
+    // No reader can be in the tree here. A batch boundary is a safe point
+    // for at most one small compaction; do not queue raw subtree pointers.
+    if (pending_cleanup_ && local_rebalance_)
+    {
+        int visits = 128;
+        const bool cleaned = compact_deleted(&Root_Node, visits, 0);
+        pending_cleanup_ = cleaned || visits <= 0;
+        if (cleaned || visits > 0)
+            cleanup_cursor_ = 0;
+    }
+#endif
     return tmp_counter;
 }
 
@@ -787,8 +961,21 @@ void KD_TREE<PointType>::Rebuild(KD_TREE_NODE **root)
 #endif
         father_ptr = (*root)->father_ptr;
         PCL_Storage.clear();
-        flatten(*root, PCL_Storage, DELETE_POINTS_REC);
-        delete_tree_nodes(root);
+#ifdef FASTLIO_K3_FRONT
+        if (fast_query_)
+        {
+            const int live = before - (*root)->invalid_point_num;
+            if (live > 0 && size_t(live) > PCL_Storage.capacity())
+                PCL_Storage.reserve(std::max(size_t(live), PCL_Storage.capacity() * 2));
+            flatten_and_free(*root);
+            *root = nullptr;
+        }
+        else
+#endif
+        {
+            flatten(*root, PCL_Storage, DELETE_POINTS_REC);
+            delete_tree_nodes(root);
+        }
         BuildTree(root, 0, PCL_Storage.size() - 1, PCL_Storage);
         if (*root != nullptr)
             (*root)->father_ptr = father_ptr;
@@ -807,7 +994,7 @@ void KD_TREE<PointType>::Rebuild(KD_TREE_NODE **root)
 }
 
 template <typename PointType>
-int KD_TREE<PointType>::Delete_by_range(KD_TREE_NODE **root, BoxPointType boxpoint, bool allow_rebuild, bool is_downsample)
+int KD_TREE<PointType>::Delete_by_range(KD_TREE_NODE **root, const BoxPointType &boxpoint, bool allow_rebuild, bool is_downsample)
 {
     if ((*root) == nullptr || (*root)->tree_deleted)
         return 0;
@@ -894,7 +1081,7 @@ int KD_TREE<PointType>::Delete_by_range(KD_TREE_NODE **root, BoxPointType boxpoi
 }
 
 template <typename PointType>
-void KD_TREE<PointType>::Delete_by_point(KD_TREE_NODE **root, PointType point, bool allow_rebuild)
+void KD_TREE<PointType>::Delete_by_point(KD_TREE_NODE **root, const PointType &point, bool allow_rebuild)
 {
     if ((*root) == nullptr || (*root)->tree_deleted)
         return;
@@ -962,7 +1149,7 @@ void KD_TREE<PointType>::Delete_by_point(KD_TREE_NODE **root, PointType point, b
 }
 
 template <typename PointType>
-void KD_TREE<PointType>::Add_by_range(KD_TREE_NODE **root, BoxPointType boxpoint, bool allow_rebuild)
+void KD_TREE<PointType>::Add_by_range(KD_TREE_NODE **root, const BoxPointType &boxpoint, bool allow_rebuild)
 {
     if ((*root) == nullptr)
         return;
@@ -1034,8 +1221,60 @@ void KD_TREE<PointType>::Add_by_range(KD_TREE_NODE **root, BoxPointType boxpoint
     return;
 }
 
+#ifdef FASTLIO_K3_FRONT
+// No concurrent writer or rebuild logger in the synchronous map. Keep the
+// comparison, update and rebuild order identical to Add_by_point.
 template <typename PointType>
-void KD_TREE<PointType>::Add_by_point(KD_TREE_NODE **root, PointType point, bool allow_rebuild, int father_axis)
+void KD_TREE<PointType>::insert_sync(KD_TREE_NODE **root, const PointType &point, int father_axis)
+{
+    auto *node = *root;
+    if (!node)
+    {
+        node = *root = new KD_TREE_NODE;
+        InitTreeNode(node);
+        node->point = point;
+        node->division_axis = (father_axis + 1) % 3;
+        Update(node);
+        if (root == &Root_Node && STATIC_ROOT_NODE)
+        {
+            STATIC_ROOT_NODE->left_son_ptr = node;
+            node->father_ptr = STATIC_ROOT_NODE;
+        }
+        return;
+    }
+    if (node->pending_push())
+        Push_Down(node);
+    const int axis = node->division_axis;
+    const bool left = axis == 0 ? point.x < node->point.x :
+                      axis == 1 ? point.y < node->point.y : point.z < node->point.z;
+    insert_sync(left ? &node->left_son_ptr : &node->right_son_ptr, point, axis);
+    Update(node);
+    node->working_flag = false;
+    if (Criterion_Check(node))
+        Rebuild(root);
+}
+
+// Live points are collected preorder, removed ones postorder, as in flatten.
+template <typename PointType>
+void KD_TREE<PointType>::flatten_and_free(KD_TREE_NODE *node)
+{
+    if (node->pending_push())
+        Push_Down(node);
+    if (!node->point_deleted)
+        PCL_Storage.push_back(node->point);
+    if (node->left_son_ptr)
+        flatten_and_free(node->left_son_ptr);
+    if (node->right_son_ptr)
+        flatten_and_free(node->right_son_ptr);
+    if (node->point_deleted && !node->point_downsample_deleted)
+        Points_deleted.push_back(node->point);
+    pthread_mutex_destroy(&node->push_down_mutex_lock);
+    delete node;
+}
+#endif
+
+template <typename PointType>
+void KD_TREE<PointType>::Add_by_point(KD_TREE_NODE **root, const PointType &point, bool allow_rebuild, int father_axis)
 {
     if (*root == nullptr)
     {
@@ -1102,7 +1341,7 @@ void KD_TREE<PointType>::Add_by_point(KD_TREE_NODE **root, PointType point, bool
 }
 
 template <typename PointType>
-void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType point, MANUAL_HEAP &q, float max_dist)
+void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, const PointType &point, MANUAL_HEAP &q, float max_dist)
 {
     if (root == nullptr || root->tree_deleted)
         return;
@@ -1111,7 +1350,7 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
     if (cur_dist > max_dist_sqr)
         return;
     int retval;
-    if (root->need_push_down_to_left || root->need_push_down_to_right)
+    if (root->pending_push())
     {
         retval = pthread_mutex_trylock(&(root->push_down_mutex_lock));
         if (retval == 0)
@@ -1287,7 +1526,7 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
 }
 
 template <typename PointType>
-void KD_TREE<PointType>::Search_by_range(KD_TREE_NODE *root, BoxPointType boxpoint, PointVector &Storage)
+void KD_TREE<PointType>::Search_by_range(KD_TREE_NODE *root, const BoxPointType &boxpoint, PointVector &Storage)
 {
     if (root == nullptr)
         return;
@@ -1332,7 +1571,7 @@ void KD_TREE<PointType>::Search_by_range(KD_TREE_NODE *root, BoxPointType boxpoi
 }
 
 template <typename PointType>
-void KD_TREE<PointType>::Search_by_radius(KD_TREE_NODE *root, PointType point, float radius, PointVector &Storage)
+void KD_TREE<PointType>::Search_by_radius(KD_TREE_NODE *root, const PointType &point, float radius, PointVector &Storage)
 {
     if (root == nullptr)
         return;
@@ -1388,6 +1627,28 @@ bool KD_TREE<PointType>::Criterion_Check(KD_TREE_NODE *root)
         son_ptr = root->right_son_ptr;
     delete_evaluation = float(root->invalid_point_num) / root->TreeSize;
     balance_evaluation = float(son_ptr->TreeSize) / (root->TreeSize - 1);
+#ifdef FASTLIO_K3_FRONT
+    // Preserve the original decision on small subtrees. On larger ones,
+    // preserve every live point in place and rebalance locally. An extremely
+    // skewed stream of inserts may still need a larger synchronous rebuild.
+    if (local_rebalance_ && root->TreeSize > local_limit)
+    {
+        const bool due = delete_evaluation > delete_criterion_param ||
+                         balance_evaluation > balance_criterion_param ||
+                         balance_evaluation < 1 - balance_criterion_param;
+        if (!due)
+            return false;
+        if (root->height >= depth_limit)
+        {
+            ++emergency_;
+            return true;
+        }
+        if (delete_evaluation > delete_criterion_param)
+            pending_cleanup_ = true;
+        ++deferred_;
+        return false;
+    }
+#endif
     if (delete_evaluation > delete_criterion_param)
     {
         return true;
@@ -1399,16 +1660,52 @@ bool KD_TREE<PointType>::Criterion_Check(KD_TREE_NODE *root)
     return false;
 }
 
+#ifdef FASTLIO_K3_FRONT
+template <typename PointType>
+bool KD_TREE<PointType>::compact_deleted(KD_TREE_NODE **root, int &visits, int offset)
+{
+    auto *node = *root;
+    if (!node || visits <= 0 || !node->invalid_point_num ||
+        node->TreeSize <= Minimal_Unbalanced_Tree_Size ||
+        offset + node->TreeSize <= cleanup_cursor_)
+        return false;
+    // Resume by preorder rank across batches, never by a borrowed pointer.
+    --visits;
+    cleanup_cursor_ = std::max(cleanup_cursor_, offset + 1);
+    if (node != Root_Node && node->TreeSize <= local_limit &&
+        float(node->invalid_point_num) / node->TreeSize > delete_criterion_param)
+    {
+        const int removed = node->invalid_point_num;
+        Rebuild(root);
+        cleaned_ += removed;
+        return true;
+    }
+    Push_Down(node);
+    auto **first = &node->left_son_ptr;
+    auto **second = &node->right_son_ptr;
+    if (*second && (!*first || (*second)->invalid_point_num > (*first)->invalid_point_num))
+        std::swap(first, second);
+    const int second_offset = offset + 1 + (*first ? (*first)->TreeSize : 0);
+    if (!compact_deleted(first, visits, offset + 1) &&
+        !compact_deleted(second, visits, second_offset))
+        return false;
+    Update(node);
+    return true;
+}
+#endif
+
 template <typename PointType>
 void KD_TREE<PointType>::Push_Down(KD_TREE_NODE *root)
 {
     if (root == nullptr)
         return;
-    Operation_Logger_Type operation;
-    operation.op = PUSH_DOWN;
-    operation.tree_deleted = root->tree_deleted;
-    operation.tree_downsample_deleted = root->tree_downsample_deleted;
-    if (root->need_push_down_to_left && root->left_son_ptr != nullptr)
+    if (!root->pending_push())
+        return;
+#ifdef FASTLIO_K3_FRONT
+    if (root->need_push_down_to_left.load(std::memory_order_acquire) && root->left_son_ptr)
+#else
+    if (root->need_push_down_to_left && root->left_son_ptr)
+#endif
     {
         if (Rebuild_Ptr == nullptr || *Rebuild_Ptr != root->left_son_ptr)
         {
@@ -1444,6 +1741,10 @@ void KD_TREE<PointType>::Push_Down(KD_TREE_NODE *root)
             if (rebuild_flag)
             {
                 pthread_mutex_lock(&rebuild_logger_mutex_lock);
+                Operation_Logger_Type operation;
+                operation.op = PUSH_DOWN;
+                operation.tree_deleted = root->tree_deleted;
+                operation.tree_downsample_deleted = root->tree_downsample_deleted;
                 Rebuild_Logger.push(operation);
                 pthread_mutex_unlock(&rebuild_logger_mutex_lock);
             }
@@ -1451,7 +1752,11 @@ void KD_TREE<PointType>::Push_Down(KD_TREE_NODE *root)
             pthread_mutex_unlock(&working_flag_mutex);
         }
     }
-    if (root->need_push_down_to_right && root->right_son_ptr != nullptr)
+#ifdef FASTLIO_K3_FRONT
+    if (root->need_push_down_to_right.load(std::memory_order_acquire) && root->right_son_ptr)
+#else
+    if (root->need_push_down_to_right && root->right_son_ptr)
+#endif
     {
         if (Rebuild_Ptr == nullptr || *Rebuild_Ptr != root->right_son_ptr)
         {
@@ -1487,6 +1792,10 @@ void KD_TREE<PointType>::Push_Down(KD_TREE_NODE *root)
             if (rebuild_flag)
             {
                 pthread_mutex_lock(&rebuild_logger_mutex_lock);
+                Operation_Logger_Type operation;
+                operation.op = PUSH_DOWN;
+                operation.tree_deleted = root->tree_deleted;
+                operation.tree_downsample_deleted = root->tree_downsample_deleted;
                 Rebuild_Logger.push(operation);
                 pthread_mutex_unlock(&rebuild_logger_mutex_lock);
             }
@@ -1502,6 +1811,11 @@ void KD_TREE<PointType>::Update(KD_TREE_NODE *root)
 {
     KD_TREE_NODE *left_son_ptr = root->left_son_ptr;
     KD_TREE_NODE *right_son_ptr = root->right_son_ptr;
+#ifdef FASTLIO_K3_FRONT
+    if (fast_query_)
+        root->height = 1 + std::max(left_son_ptr ? int(left_son_ptr->height) : 0,
+                                    right_son_ptr ? int(right_son_ptr->height) : 0);
+#endif
     float tmp_range_x[2] = {INFINITY, -INFINITY};
     float tmp_range_y[2] = {INFINITY, -INFINITY};
     float tmp_range_z[2] = {INFINITY, -INFINITY};
@@ -1717,13 +2031,13 @@ void KD_TREE<PointType>::delete_tree_nodes(KD_TREE_NODE **root)
 }
 
 template <typename PointType>
-bool KD_TREE<PointType>::same_point(PointType a, PointType b)
+bool KD_TREE<PointType>::same_point(const PointType &a, const PointType &b)
 {
     return (fabs(a.x - b.x) < EPSS && fabs(a.y - b.y) < EPSS && fabs(a.z - b.z) < EPSS);
 }
 
 template <typename PointType>
-float KD_TREE<PointType>::calc_dist(PointType a, PointType b)
+float KD_TREE<PointType>::calc_dist(const PointType &a, const PointType &b)
 {
     float dist = 0.0f;
     dist = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z);
@@ -1731,7 +2045,7 @@ float KD_TREE<PointType>::calc_dist(PointType a, PointType b)
 }
 
 template <typename PointType>
-float KD_TREE<PointType>::calc_box_dist(KD_TREE_NODE *node, PointType point)
+float KD_TREE<PointType>::calc_box_dist(KD_TREE_NODE *node, const PointType &point)
 {
     if (node == nullptr)
         return INFINITY;
@@ -1751,11 +2065,11 @@ float KD_TREE<PointType>::calc_box_dist(KD_TREE_NODE *node, PointType point)
     return min_dist;
 }
 template <typename PointType>
-bool KD_TREE<PointType>::point_cmp_x(PointType a, PointType b) { return a.x < b.x; }
+bool KD_TREE<PointType>::point_cmp_x(const PointType &a, const PointType &b) { return a.x < b.x; }
 template <typename PointType>
-bool KD_TREE<PointType>::point_cmp_y(PointType a, PointType b) { return a.y < b.y; }
+bool KD_TREE<PointType>::point_cmp_y(const PointType &a, const PointType &b) { return a.y < b.y; }
 template <typename PointType>
-bool KD_TREE<PointType>::point_cmp_z(PointType a, PointType b) { return a.z < b.z; }
+bool KD_TREE<PointType>::point_cmp_z(const PointType &a, const PointType &b) { return a.z < b.z; }
 
 // Manual heap
 
