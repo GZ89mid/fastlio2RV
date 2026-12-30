@@ -1,4 +1,4 @@
-# fastlio2npu
+# fastlio2RV
 
 从本工作区的 FASTLIO2_SAM_LC 提取的 ROS 2 激光惯性里程计。目标板为进迭时空 K3。发布 `local → body` 的局部位姿，接收点云和 IMU。独立编译与回放不需要 SAM、GTSAM、VGICP、GLIM 或 CUDA。保存的是活动局部地图，未做回环校正。
 
@@ -8,15 +8,16 @@
 
 ```bash
 source /opt/ros/humble/setup.bash
+export FASTLIO_WITH_LIVOX=OFF
 bash tools/build.sh
 source install/local_setup.bash
 K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
   K3_RT_INPUT=1 K3_RT_MATCH=1 K3_RT_TREE=exact K3_RT_POSE=1 \
   K3_MATCH_HYBRID=1 K3_MATCH_HOSTS=3 OMP_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE \
-  taskset -c 0-3 ros2 launch fastlio2npu odometry.launch.py profile:=c01 local_rate:=100.0
+  taskset -c 0-3 ros2 launch fastlio2rv odometry.launch.py profile:=c01 local_rate:=100.0
 ```
 
-上述启动命令等待外部输入。普通 ROS 工作区也可用 `colcon build --packages-select fastlio2npu` 构建。完全关闭 SpeRT 时使用 `FASTLIO_K3_FRONT=OFF BUILD_DIR="$PWD/build-cpu" INSTALL_DIR="$PWD/install-cpu" bash tools/build.sh`。工具脚本在 K3 上以 RV64GC 编译前端并关闭自动向量化。外部库可能采用各自的优化。
+上述启动命令等待外部输入。普通 ROS 工作区也可用 `colcon build --packages-select fastlio2rv` 构建。完全关闭 SpeRT 时使用 `FASTLIO_K3_FRONT=OFF BUILD_DIR="$PWD/build-cpu" INSTALL_DIR="$PWD/install-cpu" bash tools/build.sh`。工具脚本在 K3 上以 RV64GC 编译前端并关闭自动向量化。外部库可能采用各自的优化。
 
 | 配置 | 输入或输出 |
 | --- | --- |
@@ -120,3 +121,5 @@ python3 -B tools/synthetic_bag.py check "/tmp/$id/truth.csv" "results/${id}_sim_
 ## 来源
 
 独立快照保留来源项目 FASTLIO2_SAM_LC 的 LICENSE、IKFoM 头文件中的版权与许可声明和工作区的 ikd-Tree 实现。新代码包括独立里程计入口、K3 运行库、重放与验证程序。第三方代码遵循各自原始许可。
+
+?? [???????](THIRD_PARTY_NOTICES.md)?

@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
-  <name>fastlio2npu</name>
-  <version>0.1.0</version>
+  <name>fastlio2rv</name>
+  <version>0.2.0</version>
   <description>FAST-LIO2 LiDAR-inertial odometry for ROS 2 with optional SpacemiT K3 A100 execution.</description>
   <maintainer email="k3-slam@localhost.localdomain">K3 SLAM</maintainer>
   <license>MIT</license>

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Analyze fastlio2npu replay.py or K3 rt_fusion.py timing, offline.
+"""Analyze fastlio2rv replay.py or K3 rt_fusion.py timing, offline.
 
     python3 -B tools/cadence.py RESULT_DIR [--strict] [--gap-tolerance-ms 5]
 

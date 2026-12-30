@@ -57,7 +57,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('bag',type=Path)
     p.add_argument('out',type=Path)
-    p.add_argument('--exe',type=Path,default=ROOT/'install/lib/fastlio2npu/odometry_node')
+    p.add_argument('--exe',type=Path,default=ROOT/'install/lib/fastlio2rv/odometry_node')
     p.add_argument('--x',type=int,choices=range(1,5),default=2)
     p.add_argument('--a',choices=['auto','sweep',*map(str,range(9))],default='8')
     p.add_argument('--stages',default='match')
@@ -84,7 +84,7 @@ def main():
     (out/'run.json').write_text(json.dumps(dict(cmd=cmd,bag=str(dbfile),x=args.x,a=a,continuous=args.continuous,
         frames=args.frames,env={k:v for k,v in env.items() if k.startswith(('K3_','OMP_','OPENBLAS_','ROS_DOMAIN','ROS_LOCALHOST','FASTRTPS_DEFAULT_PROFILES_FILE'))}),indent=2))
     rclpy.init(args=[])
-    node=rclpy.create_node('fastlio2npu_replay')
+    node=rclpy.create_node('fastlio2rv_replay')
     lidar=node.create_publisher(PointCloud2,base+'lidar',50)
     imu=node.create_publisher(Imu,base+'imu',2000)
     scans,poses,tfs,threads,rss=[],[],[],[],[]

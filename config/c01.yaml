@@ -1,4 +1,4 @@
-# C01 sensor overrides, applied after mapping.yaml or localize.yaml.
+# C01 sensor overrides, applied after mapping.yaml.
 /**:
   ros__parameters:
     reliable_input: true

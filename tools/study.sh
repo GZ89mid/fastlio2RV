@@ -6,7 +6,7 @@ source /opt/ros/humble/setup.bash
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-96} ROS_LOCALHOST_ONLY=1
 root=${RESULTS_DIR:-$p/results}
 bag=${C01:?Set C01 to the directory containing c01_new_0.db3}
-exe=${NPU_BIN:-$p/install/lib/fastlio2npu/odometry_node}
+exe=${NPU_BIN:-$p/install/lib/fastlio2rv/odometry_node}
 prefix=${1:?Supply an unused run prefix}
 suite=${2:-pair}
 [[ "$prefix" =~ ^[A-Za-z0-9_-]+$ ]] || exit 2

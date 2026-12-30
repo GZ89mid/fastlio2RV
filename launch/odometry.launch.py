@@ -14,7 +14,7 @@ def make_node(context):
     def arg(key):
         return LaunchConfiguration(key).perform(context)
 
-    config = Path(get_package_share_directory('fastlio2npu')) / 'config'
+    config = Path(get_package_share_directory('fastlio2rv')) / 'config'
     files = [str(config / 'mapping.yaml')]
     if arg('profile') != 'default':
         files.append(str(config / (arg('profile') + '.yaml')))
@@ -25,7 +25,7 @@ def make_node(context):
         for name, kind in (('use_sim_time', bool), ('local_rate', float), ('save_local_pcd', str))
         if arg(name)
     }
-    return [Node(package='fastlio2npu', executable='odometry_node', output='screen',
+    return [Node(package='fastlio2rv', executable='odometry_node', output='screen',
                  parameters=files + [overrides])]
 
 

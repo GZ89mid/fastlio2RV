@@ -56,6 +56,7 @@ struct Permit {
     sockaddr_un addr{};
     addr.sun_family=AF_UNIX;
     for(unsigned i=0;i<capacity;++i) {
+      // Keep the v1 lock namespace shared with earlier K3 processes.
       int n=std::snprintf(addr.sun_path+1,sizeof(addr.sun_path)-1,"fastlio2npu.k3.pool.v1.%u",i);
       if(!bind(fd,reinterpret_cast<sockaddr*>(&addr),offsetof(sockaddr_un,sun_path)+1+n)) return true;
     }
