@@ -64,6 +64,21 @@ namespace fastlio
             }
             ~ScanPlanes() { active_scan = previous; }
         };
+
+        // Keep one compact lookup per processing thread. Matching and the
+        // Jacobian both join synchronously before the next update. No worker
+        // looks up its own TLS; it receives the owner's stable array address.
+        struct SharedRows
+        {
+            std::vector<int> source;
+            unsigned long long calls = 0, rows = 0, gather_ns = 0;
+            ~SharedRows()
+            {
+                if (calls)
+                    std::fprintf(stderr, "K3_ROWS direct=%d calls=%llu rows=%llu point_bytes=%zu jacobian_bytes=%zu gather_ns=%llu\n",
+                        int(esekfom::k3_shared_rows()), calls, rows, 2 * sizeof(PointType), 12 * sizeof(double), gather_ns);
+            }
+        };
 #endif
 
         // Match the manifold covariance reset used by the ESIKF after boxplus.
@@ -150,8 +165,13 @@ namespace fastlio
         cloud_down_world_.reset(new PointCloudXYZI);
         norm_vec_.reset(new PointCloudXYZI(NUM_MAX_POINTS, 1));
 
-        effect_cloud_lidar_.reset(new PointCloudXYZI(NUM_MAX_POINTS, 1));
-        effect_norm_vec_.reset(new PointCloudXYZI(NUM_MAX_POINTS, 1));
+#ifdef FASTLIO_K3_FRONT
+        if (!esekfom::k3_shared_rows())
+#endif
+        {
+            effect_cloud_lidar_.reset(new PointCloudXYZI(NUM_MAX_POINTS, 1));
+            effect_norm_vec_.reset(new PointCloudXYZI(NUM_MAX_POINTS, 1));
+        }
 
         nearest_points_.resize(NUM_MAX_POINTS);
         point_selected_flag_.resize(NUM_MAX_POINTS, false);
@@ -253,8 +273,11 @@ namespace fastlio
             nearest_points_.resize(n);
             point_selected_flag_.resize(n);
             norm_vec_->resize(n);
-            effect_cloud_lidar_->resize(n);
-            effect_norm_vec_->resize(n);
+            if (effect_cloud_lidar_)
+            {
+                effect_cloud_lidar_->resize(n);
+                effect_norm_vec_->resize(n);
+            }
         }
 
         if (status == Status::INITIALIZE)
@@ -642,12 +665,27 @@ namespace fastlio
             k3trace::active->match += k3trace::now() - before_match;
 #endif
         int effect_feat_num = 0;
+#ifdef FASTLIO_K3_FRONT
+        static thread_local SharedRows workspace;
+        const auto gather_start = k3trace::now();
+        const bool direct = esekfom::k3_shared_rows();
+        if (direct && workspace.source.size() < std::size_t(size))
+            workspace.source.resize(size);
+        int *const indices = direct ? workspace.source.data() : nullptr;
+#endif
         for (int i = 0; i < size; i++)
         {
             if (!point_selected_flag_[i])
                 continue;
-            effect_cloud_lidar_->points[effect_feat_num] = cloud_down_lidar_->points[i];
-            effect_norm_vec_->points[effect_feat_num] = norm_vec_->points[i];
+#ifdef FASTLIO_K3_FRONT
+            if (direct)
+                indices[effect_feat_num] = i;
+            else
+#endif
+            {
+                effect_cloud_lidar_->points[effect_feat_num] = cloud_down_lidar_->points[i];
+                effect_norm_vec_->points[effect_feat_num] = norm_vec_->points[i];
+            }
             effect_feat_num++;
         }
         matched_points_ = effect_feat_num;
@@ -658,18 +696,40 @@ namespace fastlio
             return;
         }
 
-        share_data.h_x = Eigen::MatrixXd::Zero(effect_feat_num, 12);
+#ifdef FASTLIO_K3_FRONT
+        if (direct)
+        {
+            // Each row writer sets all six active coefficients. Zero only
+            // disabled columns, before any Huber row scaling can read them.
+            share_data.h_x.resize(effect_feat_num, 12);
+            if (!extrinsic_est_en_) share_data.h_x.rightCols<6>().setZero();
+        }
+        else
+#endif
+            share_data.h_x = Eigen::MatrixXd::Zero(effect_feat_num, 12);
         share_data.h.resize(effect_feat_num);
 
 #ifdef FASTLIO_K3_FRONT
         const auto before_jacobian = k3trace::now();
-        const auto jacobian = [&](int i)
+        if (k3trace::active)
+        {
+            ++workspace.calls;
+            workspace.rows += effect_feat_num;
+            workspace.gather_ns += before_jacobian - gather_start;
+        }
+        const auto jacobian = [&, indices](int i)
 #else
         for (int i = 0; i < effect_feat_num; i++)
 #endif
         {
+#ifdef FASTLIO_K3_FRONT
+            const int j = indices ? indices[i] : i;
+            const PointType &laser_p = (indices ? cloud_down_lidar_ : effect_cloud_lidar_)->points[j];
+            const PointType &norm_p = (indices ? norm_vec_ : effect_norm_vec_)->points[j];
+#else
             const PointType &laser_p = effect_cloud_lidar_->points[i];
             const PointType &norm_p = effect_norm_vec_->points[i];
+#endif
             Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
             Eigen::Vector3d temp_vec = state.offset_R_L_I.toRotationMatrix() * laser_p_vec + state.offset_T_L_I;

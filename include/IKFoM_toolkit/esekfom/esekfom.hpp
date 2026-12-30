@@ -38,6 +38,7 @@
 
 #include <vector>
 #include <cstdlib>
+#include <stdexcept>
 #include <omp.h>
 
 #include <boost/bind.hpp>
@@ -57,6 +58,17 @@
 
 
 namespace esekfom {
+#ifdef FASTLIO_K3_FRONT
+// K3 SpeRT and host threads can address the same matrix. Only read it
+// after the synchronous Jacobian callback has joined every row writer.
+inline bool k3_shared_rows() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("K3_SHARED_ROWS");
+		return v && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+#endif
 
 using namespace Eigen;
 
@@ -1649,7 +1661,20 @@ public:
 			#ifdef USE_sparse
 				spMt h_x_ = dyn_share.h_x.sparseView();
 			#else
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, 12> h_x_ = dyn_share.h_x;
+				using Jacobian = Eigen::Matrix<scalar_type, Eigen::Dynamic, 12>;
+#ifdef FASTLIO_K3_FRONT
+				// Preserve the fixed 12-column Eigen product and FP64 order.
+				// The next iteration may resize dyn_share.h_x only after this
+				// iteration has consumed the complete matrix.
+				Jacobian snapshot;
+				if (!k3_shared_rows()) snapshot = dyn_share.h_x;
+				if (dyn_share.h_x.cols() != 12)
+					throw std::invalid_argument("FASTLIO requires a 12-column Jacobian");
+				const Eigen::Map<const Jacobian> h_x_(
+					k3_shared_rows() ? dyn_share.h_x.data() : snapshot.data(), dyn_share.h_x.rows(), 12);
+#else
+				Jacobian h_x_ = dyn_share.h_x;
+#endif
 			#endif
 			double solve_start = omp_get_wtime();
 			dof_Measurement = h_x_.rows();
