@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>fastlio2npu</name>
+  <version>0.1.0</version>
+  <description>FAST-LIO2 LiDAR-inertial odometry for ROS 2 with optional SpacemiT K3 A100 execution.</description>
+  <maintainer email="k3-slam@localhost.localdomain">K3 SLAM</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>pcl_conversions</depend>
+  <depend>eigen</depend>
+  <depend>libpcl-all-dev</depend>
+  <depend condition="$FASTLIO_WITH_LIVOX == 'ON'">livox_ros_driver2</depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>python3-psutil</exec_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

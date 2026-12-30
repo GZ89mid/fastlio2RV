@@ -1,0 +1,9 @@
+# For the recorded PointCloud2 bag, not live Livox CustomMsg.
+/**:
+  ros__parameters:
+    reliable_input: true
+    lidar_type: pointcloud2
+    imu_topic: /livox/imu
+    lidar_topic: /livox/lidar
+    imu_acc_unit: g
+    point_time_unit: ns

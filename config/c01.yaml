@@ -1,0 +1,21 @@
+# C01 sensor overrides, applied after mapping.yaml or localize.yaml.
+/**:
+  ros__parameters:
+    reliable_input: true
+    lidar_type: pointcloud2
+    imu_topic: /skylandx/imu
+    lidar_topic: /skylandx/lidar
+    imu_acc_unit: mps2
+    point_time_unit: s
+    lio_builder.imu_ext_pos: [0.0189, 0.02464, -0.0535]
+
+    # Tuned on c01_new. Keep these settings separate from generic Livox defaults.
+    filter_num: 3
+    lio_builder.resolution: 0.05       # far-field and ikd-Tree map [m]
+    lio_builder.near_range: 3.0        # sensor-frame radius [m]
+    lio_builder.near_resolution: 0.2   # near-field [m]
+    lio_builder.huber_delta: 0.01      # point-to-plane residual [m]
+    lio_builder.imu_gyro_cov: 0.0004
+    lio_builder.align_gravity: true
+    lio_builder.zupt.enabled: true
+    lio_builder.zupt.sigma: 0.01       # zero-velocity observation [m/s]

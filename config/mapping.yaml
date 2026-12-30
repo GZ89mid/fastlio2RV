@@ -1,0 +1,39 @@
+odometry_node:
+  ros__parameters:
+    local_frame: local
+    body_frame: body
+    imu_topic: /livox/imu
+    lidar_topic: /livox/lidar
+    lidar_type: custom
+    reliable_input: false  # true only with reliable publishers, e.g. recorded bags
+    imu_acc_unit: auto     # auto: g for custom, mps2 for pointcloud2
+    point_time_unit: s     # absolute timestamp in PointCloud2: s or ns
+    filter_num: 3          # keep one out of every N valid points
+    blind: 0.5             # m
+
+    lio_builder.async_map_rebuild: false  # deterministic ikd-Tree rebuild
+    local_rate: 20.0
+    lio_builder.det_range: 100.0
+    lio_builder.cube_len: 500.0
+    lio_builder.resolution: 0.2
+    lio_builder.gravity_init.duration: 1.0           # continuous low-motion initialization window [s]
+    lio_builder.gravity_init.max_imu_gap: 0.05       # [s]
+    lio_builder.gravity_init.min_samples: 100
+    lio_builder.gravity_init.max_gyro_norm: 0.08     # raw gyro norm [rad/s]
+    lio_builder.gravity_init.acc_norm_tolerance: 1.5 # |norm(acc)-g| [m/s^2]
+    lio_builder.gravity_init.max_acc_stddev: 0.4     # window RMS spread [m/s^2]
+    lio_builder.near_range: 3.0       # m, set to 0 for uniform sampling
+    lio_builder.near_resolution: 0.4 # m, only used if larger than resolution
+    lio_builder.zupt.enabled: true
+    lio_builder.zupt.duration: 0.6      # s
+    lio_builder.zupt.max_speed: 0.04    # m/s
+    lio_builder.zupt.max_gyro: 0.03     # rad/s after bias removal
+    lio_builder.zupt.max_acc: 0.35      # m/s^2 after gravity and bias removal
+    lio_builder.zupt.sigma: 0.03        # m/s
+    lio_builder.zupt.max_imu_gap: 0.05  # s, reset the stationary window on larger IMU gaps
+    lio_builder.zupt.min_samples: 20
+    lio_builder.zupt.min_matched_points: 30
+    lio_builder.move_thresh: 1.5
+    lio_builder.align_gravity: true
+    lio_builder.imu_ext_rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    lio_builder.imu_ext_pos: [-0.011, -0.02329, 0.04412]

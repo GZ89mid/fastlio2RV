@@ -1,0 +1,77 @@
+# fastlio2npu
+
+从本工作区的 FASTLIO2_SAM_LC 提取的 ROS 2 激光惯性里程计。目标板为进迭时空 K3。发布 `local → body` 的局部位姿，接收点云和 IMU。独立编译与回放不需要 SAM、GTSAM、VGICP、GLIM 或 CUDA。保存的是活动局部地图，未做回环校正。
+
+## 在 K3 上构建
+
+已测试 Bianbu 4.0.7、ROS 2 Humble、GCC 15.2、CMake、Ninja、PCL 1.15.1、Eigen 3.4、OpenMP、SpeRT 0.7.2 及 K3 驱动。安装 `rclcpp`、`sensor_msgs`、`nav_msgs`、`geometry_msgs`、`tf2_ros` 和 `pcl_conversions`。测试脚本还需 Python 3、psutil、rclpy 和 tf2_msgs。所有命令在项目根目录执行。
+
+```bash
+source /opt/ros/humble/setup.bash
+bash tools/build.sh
+source install/local_setup.bash
+K3_A100_CORES=8 K3_A100_STAGES=all OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
+  ros2 launch fastlio2npu odometry.launch.py profile:=c01 local_rate:=100.0
+```
+
+上述启动命令等待外部输入。普通 ROS 工作区也可用 `colcon build --packages-select fastlio2npu` 构建。完全关闭 SpeRT 时使用 `FASTLIO_K3_FRONT=OFF BUILD_DIR="$PWD/build-cpu" INSTALL_DIR="$PWD/install-cpu" bash tools/build.sh`。工具脚本在 K3 上以 RV64GC 编译前端并关闭自动向量化。外部库可能采用各自的优化。
+
+| 配置 | 输入或输出 |
+| --- | --- |
+| `profile:=c01` | `/skylandx/lidar` 与 `/skylandx/imu`，逐点绝对秒，单位 m/s² |
+| `profile:=mid360_bag` | `/livox/lidar` 与 `/livox/imu`，逐点绝对纳秒，单位 g |
+| `profile:=default` | `mapping.yaml`，默认是 Livox CustomMsg，需要在 CMake 启用 `FASTLIO_WITH_LIVOX` 并安装驱动 |
+| `/slam_odom` | nav_msgs/Odometry，配套 TF 为 local 到 body |
+| `/body_cloud`、`/local_cloud` | 有订阅时发布，独立测量时不附带可视化负载 |
+| `save_local_pcd:=/绝对路径/新文件.pcd` | 节点正常退出时保存局部 XYZI 地图。要求同步重建。拒绝覆盖已有文件 |
+
+## 调用 A100
+
+`runtime` 是可独立编译安装的共享库。启用后，前端、融合项目的 VGICP 和 SAM 可以共用同一进程的 SpeRT 工作核。按需获得单核流，按当前空闲数量决定每次可并行的宽度。外层工作在 A100 运行时，嵌套任务以当前核为协调核，借用其余空闲核，不等待被上层占用的核。每个并行工作先领取独立索引，剩余工作动态发放。调用者等待所有分块完成。仅在没有执行任何分块时允许主机回退，部分执行后遇错会向上抛出。
+
+| 环境变量 | 用法 |
+| --- | --- |
+| `K3_A100_CORES` | 全进程硬上限 0 至 8，0 关闭，auto 最多八核。仅设置这个变量就可启用前端。两种核数变量均未设置时前端保留 CPU 路径 |
+| `K3_FRONT_CORES` | 前端上限 0 至 8 或 auto，服从进程上限。auto 根据匹配时间滑动估计调节工作核数。sweep 仅用于按调用轮换宽度的诊断 |
+| `K3_MATCH_TARGET_US` | auto 匹配的软目标，默认 14000 微秒。不会截断迭代、取消匹配或丢弃输入 |
+| `K3_A100_STAGES` | 默认 match。逗号分隔，无空格，可用 match、jacobian、deskew、voxel、insert、rebuild 或 all |
+| `K3_A100_IDLE_MS` | 默认 0，持有已获授权直至进程退出。正数启用空闲回收，扫描周期约为阈值的一半。多进程共用时可从 400 开始实测 |
+| `K3_TRACE=1` | 记录输入队列与逐帧各阶段的单调时钟时间。退出时的 K3_POOL 报告 1 至 8 核调用次数，K3_WORK 报告实际核、任务 ID 和处理块数 |
+
+传感器时间、原有点云类型、迭代判据、有效点收集顺序和滤波公式保持不变。IMU 积分在 X100 上执行。去畸变按 IMU 时间段、近邻查询和雅可比按点并行。PCL 体素化和地图写入保持串行顺序，可交给任意一个空闲 A100。地图点分类、超过阈值的独立左右子树可进一步并行。使用同步重建，原始异步重建路径不并行迁移查询或树操作。A100 执行 RISC-V 代码，前端没有引入 IME 半精度近似。
+
+多进程采用 Linux 抽象 Unix 域套接字作非阻塞容量计数，退出时自动释放。只对同一网络命名空间中使用本版库的进程有效。SpeRT 决定物理核。无关程序使用独立运行库时仍可能发生仲裁等待，无法保证硬实时。使用 `bash tools/contention.sh /tmp/新的测试目录` 比较持有授权和空闲回收。嵌套阶段的任务耗时会重叠，不能相加得到总核秒。
+
+## 回放与验证
+
+录包数据库不进入 Git。以下回放需停止外部建图，使用空闲 ROS 域。默认把播放器绑至 X100 核 6，待测进程仅能使用指定的 1 至 4 个 X100 和获授权的 A100。`tools/replay.py` 直接向 ROS 2 发布 SQLite 中的原始 CDR 消息。逐帧回放在初始化阶段后等待上一帧位姿。`--continuous` 按点云传感器时间差发帧，IMU 提前送达以覆盖当前扫描。两者都保留原始消息时间戳。
+
+```bash
+source /opt/ros/humble/setup.bash
+export C01="$HOME/k3_slam/ws/src/fastlio/rosbag/c01_new"
+export MID="$HOME/k3_slam/ws/src/fastlio/rosbag/mid360_03"
+export ROS_DOMAIN_ID=96 ROS_LOCALHOST_ONLY=1
+id="trial_$(date +%s)"
+bash tools/study.sh "$id" pair
+python3 -B tools/verify.py "results/${id}_c0" "results/${id}_c8"
+bash tools/study.sh "$id" widths
+bash tools/study.sh "$id" stages
+bash tools/study.sh "$id" motion
+C01="$MID" bash tools/study.sh "${id}_mid" x100
+```
+
+- `pair` 对照同一程序的 X100 和 8 核 A100。`widths` 和 `stages` 为控制实验时长默认只跑相同的前 120 帧，设置 `N_FRAMES=0` 可对每档跑完整录包。`x100` 在 1 至 4 个 X100 核上按相反顺序复测自动模式。`motion` 做连续输入及第二路线复测。
+- 延迟从发送点云前的单调时钟时间至收到相应局部位姿，包含传输和调度。X100 核秒为进程用户态和内核态时间减去仅绑定 A100 的线程调度时间。计量时关闭空闲释放，在保存地图前结束测量。
+- 本项目的回放器针对两份指定录包及下面的仿真数据，预期前 11 帧为初始化。其他设备可自行通过节点输入话题运行，不能沿用这里的帧数验收标准。
+
+```bash
+python3 -B tools/synthetic_bag.py make "/tmp/$id" --frames 120 --distance 3
+C01="/tmp/$id" bash tools/study.sh "${id}_sim" pair
+python3 -B tools/synthetic_bag.py check "/tmp/$id/truth.csv" "results/${id}_sim_c8/slam_odom.csv"
+```
+
+仿真只检查已知运动下的里程计误差。真实的两条路线无独立真值，按同时间戳轨迹、输入完整性及局部地图一致性检查。
+
+## 来源
+
+独立快照保留来源项目 FASTLIO2_SAM_LC 的 LICENSE、IKFoM 头文件中的版权与许可声明和工作区的 ikd-Tree 实现。新代码包括独立里程计入口、K3 运行库、重放与验证程序。第三方代码遵循各自原始许可。

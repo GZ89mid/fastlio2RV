@@ -1,0 +1,13 @@
+/build/
+/install/
+/log/
+/results/
+*.db3*
+*.mcap
+*.pcd
+__pycache__/
+*.py[cod]
+*.swp
+*.user
+.vscode/
+.idea/
