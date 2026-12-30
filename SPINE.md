@@ -11,6 +11,8 @@
 
 ## 可复现构建
 
+在 K3 上可直接用 `bash tools/k3.sh build` 从本仓库的 `tools/spine-fp64.patch` 离线构建扩展，再用 `bash tools/k3.sh run c01` 启用共享行、混合匹配及 FP64 核池。见 [K3 推荐配置](README.md)。以下步骤保留单独的上游源码树供开发和切换 off、host、pool 对照，采用普通的 `build/` 与 `install/`。
+
 在 K3 的前端仓库根目录运行。主机依赖见 README。使用独立源码目录以保留原部署。补丁仅在官方基线尚未加入扩展时应用一次。
 
 ```bash

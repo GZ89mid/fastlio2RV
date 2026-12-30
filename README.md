@@ -1,12 +1,68 @@
 # fastlio2RV
 
-[可选的 SpineKernel FP64 算子、滤波优化和 K3 复测步骤](SPINE.md)
+[K3 一键构建与启动](tools/k3.sh) · [SpineKernel FP64 滤波原理](SPINE.md) · [下载两份 ROS 2 录包](https://github.com/GZ89mid/fastlio2RV/releases/tag/k3-rosbags-v1)
 
 仓库名为 `fastlio2RV`，ROS 2 包名为 `fastlio2rv`。从旧版升级时请使用新的构建目录和安装前缀。跨进程 A100 资源锁沿用原有协议名，以兼容已有的 K3 程序。
 
 从本工作区的 FASTLIO2_SAM_LC 提取的 ROS 2 激光惯性里程计。目标板为进迭时空 K3。发布 `local → body` 的局部位姿，接收点云和 IMU。独立编译与回放不需要 SAM、GTSAM、VGICP、GLIM 或 CUDA。保存的是活动局部地图，未做回环校正。
 
-## 在 K3 上构建
+## K3 推荐配置 · 连续 10 Hz
+
+以稳定输出、保留观测和释放 X100 时间为目标，优先使用 [tools/k3.sh](tools/k3.sh)。已对照的输入为 SkylandX RoboLiDAR V65（C01）和 Livox MID-360 的 PointCloud2 录包。普通 ROS 启动与无 SpeRT 构建仍可独立使用。
+
+在 K3 安装下节的依赖及 GNU patch。在仓库根目录执行以下命令。首次构建会从仓库自带补丁提取 FP64 RVV 扩展，使用独立的 `build-k3/` 和 `install-k3/`，无需下载 SpineKernel 或改动系统库。
+
+```bash
+bash tools/k3.sh build
+bash tools/k3.sh run c01
+```
+
+第二条命令等待外部 ROS 数据。MID-360 录包对应的 PointCloud2 发布者可用 `bash tools/k3.sh run mid360_bag`。C01 使用秒和 m/s²，MID-360 录包使用纳秒和 g。两种 YAML 默认使用可靠传输。如果雷达驱动只提供 best effort，在末尾追加 `-p reliable_input:=false`。接入实际设备时核对外参、话题、时间单位和 QoS。实时启动继承当前 ROS 域和网络配置。
+
+| 预设项 | 取值和作用 |
+|---|---|
+| X100 | 节点绑定 0–3 核，OpenMP 4 线程、被动等待，OpenBLAS 单线程，混合匹配最多 3 个主机工人 |
+| A100 | 进程及前端上限均为 8，按空闲核与分块数分配。启用 `match,deskew,jacobian,classify,gain`，专用模式不做空闲回收 |
+| 计算 | 近远点沿用原生表达式，启用共享点索引和雅可比。FP64 `pool` 仅对满足条件的增益矩阵分块。体素化与有序写树保留在 X100 |
+| 节拍 | 事件驱动输入，启用同帧匹配复用与位姿提前提交，目标发布相位 55 ms。同步检查参数 `local_rate=100.0`，每个有效扫描只输出一次 |
+| 地图 | 同步局部重平衡，`K3_RT_TREE=1`、`K3_TREE_LIMIT=256`。对照原树时等距点顺序可能改变，要求原树布局时使用下节的 `exact` 配置 |
+
+### 独立重放
+
+先停止外部里程计。将[两份实测录包](https://github.com/GZ89mid/fastlio2RV/releases/tag/k3-rosbags-v1)解压，令 `bags` 指向同时包含 `c01_new/` 与 `mid360_03/` 的目录。回放命令自行启动并退出里程计。每次运行使用新的输出目录。
+
+```bash
+bags="$HOME/k3_slam/ws/src/fastlio/rosbag"
+id=$(date +%Y%m%d_%H%M%S)
+bash tools/k3.sh replay "$bags/c01_new" "results/${id}_c01"
+bash tools/k3.sh replay "$bags/mid360_03" "results/${id}_mid"
+```
+
+仅回放模式默认使用域 96、同机 Fast DDS 共享内存与独立的核 6 播放器。它按传感器时间连续发送，检查输入、轨迹、TF、地图、实际 A100 工作线程、FP64 增益派发和严格节拍，失败时保留输出。此验收面向上述完整录包。短片段可能没有足够大的增益矩阵，通用测试可用 `tools/replay.py`。
+
+可在任一启动或回放命令前加 `K3_POSE_DELAY_MS=65` 复查较大的调度余量。更改相位调整的是位姿等待时间，不改变滤波计算。点云分流直接使用原生表达式，避免为单独调用 FP32 归约而打包与回读。参见[双雷达三路对照](https://github.com/spacemit-com/spacemit-open-contributions/pull/5)。
+
+以下命令以 C01 为例，在本地复核两种相位的完整轨迹及地图。使用上一步生成的 55 ms 结果，确保两次传入同一路径的录包。
+
+```bash
+K3_POSE_DELAY_MS=65 bash tools/k3.sh replay "$bags/c01_new" "results/${id}_c01_65"
+python3 -B tools/verify.py "results/${id}_c01" "results/${id}_c01_65"
+```
+
+### 双雷达整包验证
+
+同一台 K3 上，先在同一可执行文件中把发布相位从 65 ms 调到 55 ms，再用上面的脚本从干净源码离线构建，按相反顺序复测。三列 P99 均为点云送出至同机订阅端收到位姿的时间，单位 ms。每列每个录包各跑一次。
+
+| 录包 | 有效位姿 / TF | 原 65 ms | 只改相位 55 ms | 新构建 55 ms | 新构建最大延迟 | X100 核秒 | A100 核秒 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V65 | 1143 / 1143 | 69.08 | 59.74 | 59.82 | 62.09 | 78.37 | 175.67 |
+| MID-360 | 1414 / 1414 | 69.68 | 59.82 | 60.32 | 63.10 | 44.19 | 133.76 |
+
+V65 输入 1,154 帧，MID-360 输入 1,425 帧。各用 11 帧初始化。所有工况均保持约 10 Hz，发布间隔在 95–105 ms 内，无丢帧或队列溢出。每份录包的三组轨迹与局部地图 SHA-256 各自相同。核秒来自新构建整包的进程与线程 CPU 计时，播放器另计。见[逐组统计、接收抖动及输出指纹](docs/k3-preset.csv)。
+
+55 ms 配置减少的是等待时间，X100 核秒与 65 ms 接近。两条实录没有外部定位真值。上述结果仅覆盖同机回放与相同局部树策略，未计入实车采集或跨机网络时延。
+
+## 常规构建与原树运行
 
 已测试 Bianbu 4.0.7、ROS 2 Humble、GCC 15.2、CMake、Ninja、PCL 1.15.1、Eigen 3.4、OpenMP、SpeRT 0.7.2 及 K3 驱动。安装 `rclcpp`、`sensor_msgs`、`nav_msgs`、`geometry_msgs`、`tf2_ros` 和 `pcl_conversions`。测试脚本还需 Python 3、psutil、rclpy 和 tf2_msgs。所有命令在项目根目录执行。
 
@@ -41,7 +97,7 @@ K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
 | `K3_A100_CORES` | 全进程硬上限 0 至 8，0 关闭，auto 最多八核。仅设置这个变量就可启用前端。两种核数变量均未设置时前端保留 CPU 路径 |
 | `K3_FRONT_CORES` | 前端上限 0 至 8 或 auto，服从进程上限。auto 根据匹配时间滑动估计调节工作核数。sweep 仅用于按调用轮换宽度的诊断 |
 | `K3_MATCH_TARGET_US` | auto 匹配的软目标，默认 14000 微秒。不会截断迭代、取消匹配或丢弃输入 |
-| `K3_A100_STAGES` | 默认 match。逗号分隔，无空格，可用 match、jacobian、deskew、voxel、insert、rebuild、classify 或 all |
+| `K3_A100_STAGES` | 默认 match。逗号分隔，无空格，可用 match、jacobian、deskew、voxel、insert、rebuild、classify、gain 或 all。gain 需要构建 FP64 扩展并启用 pool |
 | `K3_A100_IDLE_MS` | 默认 0，持有已获授权直至进程退出。正数启用空闲回收，扫描周期约为阈值的一半。多进程共用时可从 400 开始实测 |
 | `K3_TRACE=1` | 记录输入队列与逐帧各阶段的单调时钟时间。退出时的 K3_POOL 报告 1 至 8 核调用次数，K3_WORK 报告实际核、任务 ID 和处理块数 |
 
