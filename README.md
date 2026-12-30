@@ -1,5 +1,7 @@
 # fastlio2RV
 
+仓库名为 `fastlio2RV`，ROS 2 包名为 `fastlio2rv`。从旧版升级时请使用新的构建目录和安装前缀。跨进程 A100 资源锁沿用原有协议名，以兼容已有的 K3 程序。
+
 从本工作区的 FASTLIO2_SAM_LC 提取的 ROS 2 激光惯性里程计。目标板为进迭时空 K3。发布 `local → body` 的局部位姿，接收点云和 IMU。独立编译与回放不需要 SAM、GTSAM、VGICP、GLIM 或 CUDA。保存的是活动局部地图，未做回环校正。
 
 ## 在 K3 上构建
@@ -10,7 +12,7 @@
 source /opt/ros/humble/setup.bash
 export FASTLIO_WITH_LIVOX=OFF
 bash tools/build.sh
-source install/local_setup.bash
+source install/share/fastlio2rv/local_setup.bash
 K3_A100_CORES=8 K3_A100_STAGES=match,deskew,jacobian,classify \
   K3_RT_INPUT=1 K3_RT_MATCH=1 K3_RT_TREE=exact K3_RT_POSE=1 \
   K3_MATCH_HYBRID=1 K3_MATCH_HOSTS=3 OMP_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE \
@@ -118,8 +120,10 @@ python3 -B tools/synthetic_bag.py check "/tmp/$id/truth.csv" "results/${id}_sim_
 
 仿真只检查已知运动下的里程计误差。真实的两条路线无独立真值，按同时间戳轨迹、输入完整性及局部地图一致性检查。
 
+使用 colcon 隔离安装时，先加载工作区的 `install/setup.bash`，回放器可通过 `--exe "$(ros2 pkg prefix fastlio2rv)/lib/fastlio2rv/odometry_node"` 指向节点。批量脚本可用 `NPU_BIN` 覆盖路径。
+
 ## 来源
 
 独立快照保留来源项目 FASTLIO2_SAM_LC 的 LICENSE、IKFoM 头文件中的版权与许可声明和工作区的 ikd-Tree 实现。新代码包括独立里程计入口、K3 运行库、重放与验证程序。第三方代码遵循各自原始许可。
 
-?? [???????](THIRD_PARTY_NOTICES.md)?
+详见[第三方代码说明](THIRD_PARTY_NOTICES.md)。
