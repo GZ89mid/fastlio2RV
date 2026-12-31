@@ -1,0 +1,64 @@
+name: CPU builds
+on:
+  push:
+    branches: [pure-cpu]
+  pull_request:
+    branches: [pure-cpu]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  humble:
+    name: ROS 2 Humble / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    container: ros:humble-ros-base-jammy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install CPU build and replay dependencies
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libeigen3-dev libpcl-dev \
+            ros-humble-pcl-conversions ros-humble-tf2-ros ros-humble-launch-ros \
+            python3-psutil util-linux
+      - name: Compile and run CTest
+        run: |
+          source /opt/ros/humble/setup.bash
+          JOBS=2 bash tools/cpu.sh build
+      - name: Validate launch and replay a synthetic bag
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/share/fastlio2rv/local_setup.bash
+          ros2 launch fastlio2rv odometry.launch.py --show-args
+          python3 -B tools/synthetic_bag.py make /tmp/rv-synthetic --frames 120 --distance 3
+          bash tools/cpu.sh replay /tmp/rv-synthetic /tmp/rv-result --no-map
+          python3 -B tools/synthetic_bag.py check /tmp/rv-synthetic/truth.csv /tmp/rv-result/slam_odom.csv | tee /tmp/rv-accuracy.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          stats = json.loads(Path('/tmp/rv-accuracy.json').read_text())
+          if not (stats['poses'] == 109 and stats['ate_rmse_m'] < 0.05 and stats['rpe_rmse_m'] < 0.02):
+              raise SystemExit('Synthetic trajectory outside the CPU regression limits')
+          PY
+      - name: Show replay diagnostics
+        if: failure()
+        run: |
+          tail -n 35 /tmp/rv-result/mapping.log || true
+          cat /tmp/rv-result/metrics.json || true

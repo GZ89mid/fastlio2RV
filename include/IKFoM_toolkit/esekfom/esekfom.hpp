@@ -46,9 +46,6 @@
 #include <Eigen/Geometry>
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
-#ifdef FASTLIO_SPINE_FILTER
-#include "spine_filter.hpp"
-#endif
 
 #include "../mtk/types/vect.hpp"
 #include "../mtk/types/SOn.hpp"
@@ -61,8 +58,7 @@
 
 
 namespace esekfom {
-#ifdef FASTLIO_K3_FRONT
-// K3 SpeRT and host threads can address the same matrix. Only read it
+// Row workers write directly into the filter matrix. Only read it
 // after the synchronous Jacobian callback has joined every row writer.
 inline bool k3_shared_rows() {
 	static const bool enabled = [] {
@@ -71,7 +67,6 @@ inline bool k3_shared_rows() {
 	}();
 	return enabled;
 }
-#endif
 
 using namespace Eigen;
 
@@ -1665,7 +1660,6 @@ public:
 				spMt h_x_ = dyn_share.h_x.sparseView();
 			#else
 				using Jacobian = Eigen::Matrix<scalar_type, Eigen::Dynamic, 12>;
-#ifdef FASTLIO_K3_FRONT
 				// Preserve the fixed 12-column Eigen product and FP64 order.
 				// The next iteration may resize dyn_share.h_x only after this
 				// iteration has consumed the complete matrix.
@@ -1675,9 +1669,6 @@ public:
 					throw std::invalid_argument("FASTLIO requires a 12-column Jacobian");
 				const Eigen::Map<const Jacobian> h_x_(
 					k3_shared_rows() ? dyn_share.h_x.data() : snapshot.data(), dyn_share.h_x.rows(), 12);
-#else
-				Jacobian h_x_ = dyn_share.h_x;
-#endif
 			#endif
 			double solve_start = omp_get_wtime();
 			dof_Measurement = h_x_.rows();
@@ -1815,10 +1806,6 @@ public:
 				cov P_temp = (P_/R).inverse();
 				//Eigen::Matrix<scalar_type, 12, Eigen::Dynamic> h_T = h_x_.transpose();
 				Eigen::Matrix<scalar_type, 12, 12> HTH;
-#ifdef FASTLIO_SPINE_FILTER
-				const bool compact = n == 23 && spine_filter::gram(h_x_.data(), h_x_.rows(), HTH.data());
-				if (!compact)
-#endif
 					HTH.noalias() = h_x_.transpose() * h_x_;
 				P_temp. template block<12, 12>(0, 0) += HTH;
 				/*
@@ -1839,10 +1826,7 @@ public:
 				*/
 				cov P_inv = P_temp.inverse();
 				//std::cout << "line 1781" << std::endl;
-#ifdef FASTLIO_SPINE_FILTER
-				if (!compact || !spine_filter::gain(P_inv.data(), h_x_.data(), h_x_.rows(), dyn_share.h.data(), K_h.data()))
-#endif
-					K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
+				K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
 				//std::cout << "line 1780" << std::endl;
 				//cov HTH_cur = cov::Zero();
 				//HTH_cur. template block<12, 12>(0, 0) = HTH;

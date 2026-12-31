@@ -1,8 +1,6 @@
 #pragma once
 #include <stdio.h>
-#ifdef FASTLIO_K3_FRONT
 #include <atomic>
-#endif
 #include <queue>
 #include <pthread.h>
 #include <chrono>
@@ -69,24 +67,15 @@ public:
         bool tree_deleted = false;
         bool point_downsample_deleted = false;
         bool tree_downsample_deleted = false;
-#ifdef FASTLIO_K3_FRONT
         // Readers test the lazy flags outside the push-down mutex. Publish
         // child updates before permitting a concurrent search to skip it.
         std::atomic<bool> need_push_down_to_left{false};
         std::atomic<bool> need_push_down_to_right{false};
         unsigned char height = 1;
-#else
-        bool need_push_down_to_left = false;
-        bool need_push_down_to_right = false;
-#endif
         bool pending_push() const
         {
-#ifdef FASTLIO_K3_FRONT
             return need_push_down_to_left.load(std::memory_order_acquire) ||
                    need_push_down_to_right.load(std::memory_order_acquire);
-#else
-            return need_push_down_to_left || need_push_down_to_right;
-#endif
         }
         bool working_flag = false;
         pthread_mutex_t push_down_mutex_lock;
@@ -220,7 +209,6 @@ public:
     };
 
 private:
-#ifdef FASTLIO_K3_FRONT
     // Only synchronous maps allow queries to borrow immutable node pointers.
     bool fast_query_ = false, local_rebalance_ = false, pending_cleanup_ = false;
     unsigned long long deferred_ = 0, emergency_ = 0, cleaned_ = 0;
@@ -232,7 +220,6 @@ private:
     bool compact_deleted(KD_TREE_NODE **root, int &visits, int offset);
     struct NeighborHeap;
     void search_five(KD_TREE_NODE *root, const PointType &point, NeighborHeap &heap, float max_sq);
-#endif
     // Multi-thread Tree Rebuild
     bool termination_flag = false;
     bool rebuild_flag = false;

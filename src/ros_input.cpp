@@ -3,7 +3,6 @@
 #include <cstdlib>
 #include <exception>
 #include <thread>
-#ifdef FASTLIO_K3_FRONT
 #include <cstdio>
 #include <time.h>
 
@@ -26,7 +25,6 @@ void traceQueuedScan(const LivoxData &lidar)
                  lidar.buffer.size(), static_cast<long long>(lidar.buffer.back().end * 1e9));
 }
 }
-#endif
 
 namespace fastlio
 {
@@ -124,9 +122,7 @@ RosInput::RosInput(rclcpp::Node &node, Mode mode) : node_(node)
             lidar_.topic, qos.keep_last(50), [this](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg) {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 lidar_.callback(std::move(msg));
-#ifdef FASTLIO_K3_FRONT
                 traceQueuedScan(lidar_);
-#endif
                 notifyScan();
             }, options);
 #else
@@ -139,9 +135,7 @@ RosInput::RosInput(rclcpp::Node &node, Mode mode) : node_(node)
             lidar_.topic, qos.keep_last(50), [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 lidar_.pointcloud2Callback(std::move(msg));
-#ifdef FASTLIO_K3_FRONT
                 traceQueuedScan(lidar_);
-#endif
                 notifyScan();
             }, options);
     else
@@ -159,7 +153,6 @@ bool RosInput::scanReady() const
 void RosInput::notifyScan()
 {
     if (!events_ || !scanReady()) return;
-#ifdef FASTLIO_K3_FRONT
     static const bool log = [] {
         const char *s = std::getenv("K3_TRACE");
         return s && std::string(s) == "1";
@@ -173,7 +166,6 @@ void RosInput::notifyScan()
                      static_cast<long long>(last_ready_ * 1e9),
                      ts.tv_sec * 1000000000LL + ts.tv_nsec, imu_.received_count);
     }
-#endif
     scan_ready_.notify_one();
 }
 

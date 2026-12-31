@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Check a replay window, or compare outputs of multiple matching windows.
 
-    python3 -B tools/verify.py results/c0 results/c8
+    python3 -B tools/verify.py results/cpu4 results/cpu8
 
 Only files in the result directories are read. A no-map run is recognized by
-the absence of save_local_pcd in its recorded command. TF equality is checked
-by the live recorder; the archived result contains its verdict and TF count.
+the absence of save_local_pcd in its recorded command. Check the mapper's
+loaded binaries, CPU affinity and recorded TF against the odometry stream.
 """
 
 import argparse
@@ -54,31 +54,33 @@ def one(log, pattern):
     return hits[0]
 
 
+def check_libraries(paths):
+    names = {Path(p).name.lower() for p in paths}
+    require('odometry_node' in names, 'odometry executable missing')
+    blocked = ('libk3_pool', 'libspert', 'libspinekernel', 'libgtsam', 'libk3_vgicp')
+    unexpected = sorted(name for name in names if name.startswith(blocked))
+    require(not unexpected, f'unexpected runtime or backend: {unexpected}')
+
+
 def settings(folder, run, m):
-    n, mode, env, cmd = run['x'], run['a'], run['env'], run['cmd']
-    require(n in range(1, 5) and mode in ('auto', 'sweep', *map(str, range(9))), 'core settings')
-    require(all(run[k] == m[k] for k in ('x', 'a', 'continuous')), 'run/metrics configuration')
-    mask = set(range(n))
-    require(cmd[:3] == ['taskset', '-c', ','.join(map(str, range(n)))] and
+    n, env, cmd = run['x'], run['env'], run['cmd']
+    cpus = run['cpus']
+    require(n > 0 and len(cpus) == n and cpus == sorted(set(cpus)) and min(cpus) >= 0, 'mapper CPU list')
+    require(run['a'] == m['a'] == '0' and m['ai_s'] == 0, 'CPU-only settings')
+    require(all(run[k] == m[k] for k in ('x', 'continuous')), 'run/metrics configuration')
+    require(cmd[:3] == ['taskset', '-c', ','.join(map(str, cpus))] and
             'local_rate:=100.0' in cmd, 'mapper taskset or rate')
-    cap = int(mode) if mode.isdigit() else 8
     expected = dict(OMP_NUM_THREADS=str(n), OPENBLAS_NUM_THREADS='1', OMP_WAIT_POLICY='PASSIVE',
-                    K3_A100_CORES=str(cap), K3_FRONT_CORES=mode, K3_A100_STAGES=m['stages'],
-                    K3_A100_IDLE_MS='0', K3_TRACE='1')
+                    K3_TRACE='1')
     for key, value in expected.items():
         require(env.get(key) == value, f'unexpected {key}')
-    libs = (folder / 'loaded.txt').read_text(encoding='utf-8').splitlines()
-    require(any('odometry_node' in p for p in libs) and
-            not any('libgtsam' in p or 'libk3_vgicp' in p for p in libs), 'odometry binary or unexpected backend')
-    if cap:
-        for library in ('libk3_pool', 'libspert'):
-            require(any(library in p for p in libs), f'missing {library}')
-    return mask, cap
+    check_libraries((folder / 'loaded.txt').read_text(encoding='utf-8').splitlines())
+    return set(cpus)
 
 
 def threads(folder, m, mask):
-    """Mirror replay.sample, including idle SpeRT threads on unused cores."""
-    first, last, a100, seen = {}, {}, {}, set()
+    """Check all sampled mapper threads, including idle workers."""
+    first, last, seen = {}, {}, set()
     wall = -1
     for t, tid, allowed, cpu, ns in rows(folder / 'threads.csv', 'wall_s tid allowed last_cpu sched_ns'):
         t, tid, cpu, ns = float(t), int(tid), int(cpu), int(ns)
@@ -89,76 +91,22 @@ def threads(folder, m, mask):
             seen.clear()
         require(tid > 0 and tid not in seen and ns >= last.get(tid, 0), f'TID {tid}: counter or duplicate')
         seen.add(tid)
-        require(cpu in cpus and (cpus <= mask or cpus <= set(range(8, 16))), f'TID {tid}: CPU affinity')
+        require(cpu in cpus and cpus <= mask, f'TID {tid}: CPU affinity')
         if t == 0:
             first[tid] = ns
         last[tid] = ns
-        if cpu >= 8:
-            a100.setdefault(tid, set()).add(cpu)
     require(wall > 0 and first, 'empty thread window')
     same(wall, m['elapsed_s'], 'elapsed_s')
-    # psutil process accounting includes short-lived tasks missed by sampling.
-    # The per-thread host sum is diagnostic, not an exact substitute.
-    delta = {tid: (ns - first.get(tid, 0)) for tid, ns in last.items()}
-    ai = sum(delta[tid] for tid in a100) * 1e-9
-    sampled_host = sum(ns for tid, ns in delta.items() if tid not in a100) * 1e-9
-    if 'cpu_start_s' in m or 'cpu_end_s' in m:
-        require(0 <= m['cpu_start_s'] <= m['cpu_end_s'], 'process counter endpoints')
-        same(m['cpu_end_s'] - m['cpu_start_s'], m['cpu_s'], 'cpu_s')
-    host = m['cpu_s'] - ai
-    require(0 < host <= wall * len(mask) + 0.05 and sampled_host > 0, 'X100 CPU budget')
-    same(ai, m['ai_s'], 'ai_s')
+    # Process accounting also covers short-lived tasks that escape sampling.
+    sampled = sum(ns - first.get(tid, 0) for tid, ns in last.items()) * 1e-9
+    require(0 <= m['cpu_start_s'] <= m['cpu_end_s'], 'process counter endpoints')
+    same(m['cpu_end_s'] - m['cpu_start_s'], m['cpu_s'], 'cpu_s')
+    host = m['cpu_s']
+    require(0 < host <= wall * len(mask) + 0.05 and sampled > 0, 'CPU budget')
+    same(host / wall, m['mean_cpu_cores'], 'mean_cpu_cores')
     same(host, m['x100_s'], 'x100_s')
     same(host / wall, m['mean_x100'], 'mean_x100')
-    return {tid: cpus for tid, cpus in a100.items() if delta[tid] > 0}, sampled_host
-
-
-def pool(log, m, cap, tasks):
-    if not cap:
-        require(not tasks and m['ai_s'] == 0 and not re.search(r'K3_(FRONT|POOL|WORK|SWEEP) ', log),
-                'A100 activity in CPU baseline')
-        return {}
-    requested, calls, points, fallback = map(int, one(log, r'K3_FRONT cap=(\d+) calls=(\d+) points=(\d+) fallback=(\d+)'))
-    limit, peak, grants, expired, idle = map(int, one(log,
-        r'K3_GRANTS limit=(\d+) peak=(\d+) grants=(\d+) expired=(\d+) idle_ms=(\d+)'))
-    require(requested == cap and 0 < peak == grants <= limit <= cap and fallback == expired == idle == 0,
-            'pool limits, grants or fallback')
-    enabled = set(m['stages'].split(','))
-    workers = {}
-    for name, cpu, tid, blocks, ns in re.findall(
-            r'K3_WORK stage=(\w+) cpu=(\d+) tid=(\d+) blocks=(\d+) cpu_ns=(\d+)', log):
-        cpu, tid, blocks, ns = map(int, (cpu, tid, blocks, ns))
-        stage = workers.setdefault(name, {})
-        require(cpu in tasks.get(tid, set()) and cpu not in stage and blocks > 0 and ns > 0,
-                f'{name}: missing, duplicate or inactive A100 worker {tid} on {cpu}')
-        stage[cpu] = blocks
-    hist = {}
-    for name, count, blocks, shrunk, widths in re.findall(
-            r'K3_POOL stage=(\w+) calls=(\d+) blocks=(\d+) shrunk=(\d+) widths=([\d,]+)', log):
-        count, blocks, shrunk = map(int, (count, blocks, shrunk))
-        bins = list(map(int, widths.split(',')))
-        stage = workers.get(name, {})
-        require(name not in hist and (enabled == {'all'} or name in enabled), f'{name}: unexpected stage')
-        require(len(bins) == 8 and sum(bins) == count > 0 and shrunk <= count and
-                not any(bins[min(peak, len(stage)):]) and sum(stage.values()) == blocks and
-                sum(i * n for i, n in enumerate(bins, 1)) <= blocks, f'{name}: widths or block counts')
-        if name == 'match':
-            hybrid = re.findall(r'K3_HYBRID host_match_blocks=(\d+)', log)
-            total = blocks + (int(hybrid[0]) if hybrid else 0)
-            require(count == calls and 64 * (total - calls) < points <= 64 * total, 'match workload')
-        hist[name] = bins
-    require(hist and hist.keys() == workers.keys() and log.count('K3_POOL ') == len(hist)
-            and log.count('K3_WORK ') == sum(map(len, workers.values())), 'pool/worker record mismatch')
-    require(('match' in hist) == (calls > 0) == (points > 0), 'front counters')
-    if ('match' in enabled or enabled == {'all'}) and m['poses'] > 1:
-        require(calls > 0, 'matching requested but inactive')
-    if m['a'] == 'sweep':
-        sweep = re.findall(r'K3_SWEEP call=(\d+) target=(\d+) points=(\d+) wall_ns=(\d+)', log)
-        require(len(sweep) == calls and sum(int(r[2]) for r in sweep) == points, 'sweep totals')
-        for i, (seq, target, size, ns) in enumerate(sweep):
-            require(int(seq) == i and int(target) == 1 + (i * 5 + i // 8) % 8 and int(size) > 0 and int(ns) > 0,
-                    f'sweep call {i}')
-    return hist
+    return sampled
 
 
 def seconds(t):
@@ -177,16 +125,18 @@ def trajectory(folder, log, run, m):
     poses = [tuple(map(float, row)) for row in rows(folder / 'slam_odom.csv', 't x y z qx qy qz qw')]
     latencies = list(rows(folder / 'latency.csv', 'scan_index lidar_stamp_ns scan_end_ns lidar_monotonic_ns '
                           'odom_monotonic_ns scan_duration_ms latency_ms'))
-    warmup = m.get('warmup', 11)
-    require(0 <= warmup < n and n - warmup == m['poses'] == m['tf'] == len(poses) == len(latencies)
+    tfs = list(rows(folder / 'tf.csv', 'stamp_ns x y z qx qy qz qw'))
+    warmup = 11
+    require(warmup < n and n - warmup == m['poses'] == m['tf'] == len(tfs) == len(poses) == len(latencies)
             == int(one(log, r'Odometry totals: poses=(\d+)')), 'pose, TF or latency count mismatch')
     ends, delays = [], []
     previous_tx = 0
-    for i, (pose, row) in enumerate(zip(poses, latencies), warmup):
+    for i, (pose, tf, row) in enumerate(zip(poses, tfs, latencies), warmup):
         seq, start, end, rx, tx = map(int, row[:5])
         require(seq == i and (start, rx) == scans[i] and 80_000_000 <= end - start <= 120_000_000
                 and rx <= tx and previous_tx < tx and (not ends or ends[-1] < end), f'scan/pose pairing {i}')
         require(all(map(math.isfinite, pose)) and abs(math.hypot(*pose[4:]) - 1) < 1e-5, f'pose {i}')
+        require(int(tf[0]) == end and tuple(map(float, tf[1:])) == pose[1:], f'TF mismatch at scan {i}')
         same(seconds(end) - seconds(scans[0][0]), pose[0], f'pose {i} time')
         same((end - start) / 1e6, float(row[5]), f'scan {i} duration')
         same((tx - rx) / 1e6, float(row[6]), f'scan {i} latency')
@@ -197,11 +147,9 @@ def trajectory(folder, log, run, m):
     for q in (50, 95, 99, 100):
         key = f'p{q}_ms'
         same(delays[math.ceil(len(delays) * q / 100) - 1], m[key], key)
-    # CPU-only builds omit trace lines. If present, verify the entire window.
-    if 'K3_FRAME ' in log:
-        frames = re.findall(r'K3_FRAME synced=(\d+)[^\n]*? end_ns=(\d+)', log)
-        require([(int(i), int(t)) for i, t in frames] == list(enumerate(ends, warmup + 1)),
-                'mapper timestamps or dropped frames')
+    frames = re.findall(r'K3_FRAME synced=(\d+)[^\n]*? end_ns=(\d+)', log)
+    require([(int(i), int(t)) for i, t in frames] == list(enumerate(ends, warmup + 1)),
+            'mapper timestamps or dropped frames')
     return tuple(t for t, _ in scans), tuple(ends)
 
 
@@ -209,11 +157,11 @@ def verify(folder, maps=None):
     m = json.loads((folder / 'metrics.json').read_text(encoding='utf-8'))
     run = json.loads((folder / 'run.json').read_text(encoding='utf-8'))
     log = (folder / 'mapping.log').read_text(encoding='utf-8', errors='replace')
-    mask, cap = settings(folder, run, m)
+    mask = settings(folder, run, m)
     stamps = trajectory(folder, log, run, m)
     require(m['valid'] is True, 'recorder rejected this run, including live TF checks')
-    tasks, sampled = threads(folder, m, mask)
-    widths = pool(log, m, cap, tasks)
+    sampled = threads(folder, m, mask)
+    require(not re.search(r'K3_(FRONT|POOL|WORK|SWEEP|SPINE) ', log), 'unexpected accelerator activity')
     odo = digest(folder / 'slam_odom.csv')
     require(odo == m['odom_sha'], 'trajectory digest mismatch')
     save = any(t.startswith('save_local_pcd:=') for t in run['cmd'])
@@ -227,9 +175,9 @@ def verify(folder, maps=None):
     require(m['map_sha'] == map_sha and (not save or cloud.stat().st_size > 0), 'map digest mismatch')
     # Compare bag identity and timestamps, not host submission times or CPU budgets.
     identity = (run['bag'], m['imu'], stamps)
-    summary = dict(directory=str(folder), x=m['x'], a=m['a'], scans=m['lidar'], poses=m['poses'],
-                   ai_s=m['ai_s'], x100_s=m['x100_s'], sampled_x100_s=sampled, p95_ms=m['p95_ms'],
-                   p99_ms=m['p99_ms'], widths=widths, odom_sha=odo, map_sha=map_sha)
+    summary = dict(directory=str(folder), x=m['x'], scans=m['lidar'], poses=m['poses'],
+                   x100_s=m['x100_s'], sampled_x100_s=sampled, p95_ms=m['p95_ms'],
+                   p99_ms=m['p99_ms'], odom_sha=odo, map_sha=map_sha)
     return identity, summary
 
 

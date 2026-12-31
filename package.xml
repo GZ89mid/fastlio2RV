@@ -2,7 +2,7 @@
 <package format="3">
   <name>fastlio2rv</name>
   <version>0.2.0</version>
-  <description>FAST-LIO2 LiDAR-inertial odometry for ROS 2 with optional SpacemiT K3 A100 execution.</description>
+  <description>FAST-LIO2 LiDAR-inertial odometry for ROS 2 on general-purpose CPUs using Eigen and OpenMP.</description>
   <maintainer email="k3-slam@localhost.localdomain">K3 SLAM</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

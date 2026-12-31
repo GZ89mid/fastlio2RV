@@ -1,9 +1,5 @@
 #include "lio_builder/imu_processor.h"
-#ifdef FASTLIO_K3_FRONT
-#include "k3_front_pool.hpp"
 #include "lio_builder/k3_stage_trace.hpp"
-#include <limits>
-#endif
 
 namespace fastlio
 {
@@ -180,14 +176,10 @@ namespace fastlio
 
         // 畸变矫正
         auto it_pcl = out->points.rbegin();
-#ifdef FASTLIO_K3_FRONT
         const auto start = k3trace::now();
         using Iterator = decltype(it_pcl);
         using Tail = decltype(imu_poses_.begin());
         const auto compensate = [&](Tail it_kp, Iterator &it_pcl, Iterator end)
-#else
-        for (auto it_kp = imu_poses_.end() - 1; it_kp != imu_poses_.begin(); it_kp--)
-#endif
         {
             auto head = it_kp - 1;
             auto tail = it_kp;
@@ -198,11 +190,7 @@ namespace fastlio
             Eigen::Vector3d imu_acc = tail->acc;
             Eigen::Vector3d imu_gyro = tail->gyro;
 
-#ifdef FASTLIO_K3_FRONT
             for (; it_pcl != end && it_pcl->curvature / 1000.0 >= head->offset; ++it_pcl)
-#else
-            for (; it_pcl != out->points.rend() && it_pcl->curvature / 1000.0 >= head->offset; ++it_pcl)
-#endif
             {
                 const double dt = it_pcl->curvature / double(1000) - head->offset;
                 Eigen::Vector3d point(it_pcl->x, it_pcl->y, it_pcl->z);
@@ -213,13 +201,10 @@ namespace fastlio
                 it_pcl->x = p_compensate(0);
                 it_pcl->y = p_compensate(1);
                 it_pcl->z = p_compensate(2);
-
             }
-        }
-#ifdef FASTLIO_K3_FRONT
-        ;
-        bool dispatched = false;
-        if (k3front::enabled("deskew"))
+        };
+#ifdef FASTLIO_PARALLEL_MATCH
+        if (out->size() >= 768)
         {
             // Preserve the reverse cursor and >= test at IMU boundaries,
             // including duplicate timestamps and any uncorrected prefix.
@@ -244,18 +229,19 @@ namespace fastlio
                 if (cursor != begin)
                     ranges.push_back({tail, begin, cursor});
             }
-            if (!ranges.empty() && ranges.size() <= std::numeric_limits<int>::max())
-                dispatched = k3front::stage("deskew", static_cast<int>(ranges.size()), [&](int i) {
-                    auto range = ranges[i];
-                    compensate(range.tail, range.begin, range.end);
-                }, 1);
+#pragma omp parallel for schedule(static)
+            for (std::size_t i = 0; i < ranges.size(); ++i)
+            {
+                auto range = ranges[i];
+                compensate(range.tail, range.begin, range.end);
+            }
         }
-        if (!dispatched)
+        else
+#endif
             for (auto tail = imu_poses_.end() - 1; tail != imu_poses_.begin(); --tail)
                 compensate(tail, it_pcl, out->points.rend());
         if (k3trace::active)
             k3trace::active->deskew += k3trace::now() - start;
-#endif
     }
 
     bool IMUProcessor::operator()(const MeasureGroup &meas, PointCloudXYZI::Ptr &out)

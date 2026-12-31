@@ -12,9 +12,8 @@ subsequent modifications. The source project's [MIT notice](LICENSE) is retained
   [ikd-Tree](https://github.com/hku-mars/ikd-Tree). The imported files contain no
   separate license grant from this project. Check the applicable upstream terms
   when redistributing or integrating these components.
-- ROS 2, Eigen, PCL, OpenMP, optional Livox messages and the SpacemiT SpeRT
-  runtime are external dependencies. Install them separately under their own terms.
+- ROS 2, Eigen, PCL, OpenMP and optional Livox messages are external
+  dependencies. Install them separately under their own terms.
 
-The K3 scheduler is included for local odometry. No graph optimizer, loop closure
-implementation, ROS recordings, vendor runtime binaries or generated point maps
-are distributed in this repository.
+No graph optimizer, loop closure implementation, ROS recordings, vendor runtime
+binaries or generated point maps are distributed in this repository.
